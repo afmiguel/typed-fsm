@@ -81,8 +81,8 @@ fn build_err<E: std::fmt::Display>(e: E) -> DiagramError {
 /// short-form operators (`&&` → ` and `), tighten punctuation. Produces a
 /// string suitable for use as a logical event/guard fragment.
 ///
-/// Presentation concerns (HTML line breaks, Mermaid escapes) live in
-/// [`format_label_for_mermaid`] — not here.
+/// Presentation concerns live elsewhere: line breaks in
+/// [`format_label_for_mermaid`], Mermaid escapes in `mermaid-builder`.
 pub fn normalize_source(s: String) -> String {
     let mut res = s.replace(['\n', '\r'], " ");
 
@@ -156,9 +156,11 @@ impl TransitionLabel {
     }
 }
 
-/// Render a [`TransitionLabel`] for a Mermaid edge. Inserts the `<br/>` line
-/// break in front of brace-destructured patterns, joins the guard list, and
-/// escapes `:` as `#colon;` so Mermaid doesn't truncate at the colon.
+/// Render a [`TransitionLabel`] for a Mermaid edge. Joins the guard list and
+/// puts guards and brace-destructured patterns on their own line.
+///
+/// The result is plain text: `mermaid-builder` escapes reserved characters and
+/// writes `\n` as `<br>`, so escaping here would double-escape the label.
 pub fn format_label_for_mermaid(label: &TransitionLabel) -> String {
     if label.is_empty() {
         // Mermaid requires *some* label text on an edge; use `*` as the
@@ -174,14 +176,12 @@ pub fn format_label_for_mermaid(label: &TransitionLabel) -> String {
         if events.is_empty() {
             format!("[ if {} ]", guards)
         } else {
-            format!("{}<br/>[ if {} ]", events, guards)
+            format!("{}\n[ if {} ]", events, guards)
         }
     };
 
     // Visual: put destructured-field braces on their own line.
-    let combined = combined.replace(" {", "<br/>{");
-    // Mermaid escape: `:` is a syntax character inside edge labels.
-    combined.replace(':', "#colon;")
+    combined.replace(" {", "\n{")
 }
 
 pub struct TransitionInfo {
@@ -440,9 +440,11 @@ impl<'a> TransitionExtractor<'a> {
                     self.current_label.push_event(pat_label);
 
                     if self.include_guards {
-                        if let Some(guard) = it.guard() {
+                        // The guard node includes its `if` keyword; take only
+                        // the condition so the label doesn't read `if if`.
+                        if let Some(cond) = it.guard().and_then(|g| g.condition()) {
                             let guard_str =
-                                normalize_source(guard.syntax().text().to_string());
+                                normalize_source(cond.syntax().text().to_string());
                             self.current_label.push_guard(guard_str);
                         }
                     }
@@ -1217,8 +1219,11 @@ where
     )?;
     Ok(StateDiagram::from(builder)
         .to_string()
-        .replace("\r\n", "\n")
-        .replace("    direction LR\n", ""))
+        .lines()
+        // Nested diagrams emit the line at their own indentation.
+        .filter(|line| line.trim() != "direction LR")
+        .map(|line| format!("{line}\n"))
+        .collect())
 }
 
 #[cfg(test)]
@@ -1228,7 +1233,7 @@ mod tests {
     #[test]
     fn test_normalize_source() {
         // Source normalization MUST NOT leak Mermaid-presentation tokens
-        // (`<br/>`, `#colon;`) — those belong to format_label_for_mermaid.
+        // (line breaks, entity codes).
         let input = "ctx . timer . is_expired ( )".to_string();
         assert_eq!(normalize_source(input), "ctx.timer.is_expired()");
 
@@ -1270,12 +1275,12 @@ mod tests {
     }
 
     #[test]
-    fn format_label_event_only_escapes_colons() {
+    fn format_label_event_only_is_left_unescaped() {
         let label = TransitionLabel {
             events: vec!["Event::Press".to_string()],
             guards: vec![],
         };
-        assert_eq!(format_label_for_mermaid(&label), "Event#colon;#colon;Press");
+        assert_eq!(format_label_for_mermaid(&label), "Event::Press");
     }
 
     #[test]
@@ -1284,7 +1289,7 @@ mod tests {
             events: vec!["Press".to_string()],
             guards: vec!["a > 0".to_string()],
         };
-        assert_eq!(format_label_for_mermaid(&label), "Press<br/>[ if a > 0 ]");
+        assert_eq!(format_label_for_mermaid(&label), "Press\n[ if a > 0 ]");
     }
 
     #[test]
@@ -1295,17 +1300,17 @@ mod tests {
         };
         assert_eq!(
             format_label_for_mermaid(&label),
-            "Press<br/>[ if a > 0 and b < 5 ]",
+            "Press\n[ if a > 0 and b < 5 ]",
         );
     }
 
     #[test]
-    fn format_label_inserts_br_before_destructured_brace() {
+    fn format_label_breaks_line_before_destructured_brace() {
         let label = TransitionLabel {
             events: vec!["Apply { a, b }".to_string()],
             guards: vec![],
         };
-        assert_eq!(format_label_for_mermaid(&label), "Apply<br/>{ a, b }");
+        assert_eq!(format_label_for_mermaid(&label), "Apply\n{ a, b }");
     }
 
     #[test]
@@ -1315,6 +1320,47 @@ mod tests {
             guards: vec!["x == 1".to_string()],
         };
         assert_eq!(format_label_for_mermaid(&label), "[ if x == 1 ]");
+    }
+
+    #[test]
+    fn rendered_labels_are_escaped_exactly_once() {
+        let fsm = parse_for_test(
+            r#"
+            state_machine! {
+                Name: MyFsm,
+                States: {
+                    Idle => {
+                        process: |ctx, evt| {
+                            match evt {
+                                MyEvent::Set { x } => {
+                                    if ctx.limit > 5 {
+                                        Transition::To(Self::Done)
+                                    } else {
+                                        Transition::None
+                                    }
+                                }
+                                MyEvent::Reset if ctx.armed => Transition::To(Self::Done),
+                                _ => Transition::None,
+                            }
+                        }
+                    },
+                    Done => { process: |_c, _e| { Transition::None } },
+                }
+            }
+        "#,
+        )
+        .expect("macro should parse");
+
+        let out = generate_mermaid_simple(&fsm, true, &FunctionRegistry::new())
+            .expect("diagram should build");
+        assert!(
+            out.contains("MyEvent#58;#58;Set<br>{ x }<br>[ if ctx.limit"),
+            "unexpected label rendering:\n{out}",
+        );
+        assert!(
+            out.contains("MyEvent#58;#58;Reset<br>[ if ctx.armed ]"),
+            "match-arm guard should render without a doubled `if`:\n{out}",
+        );
     }
 
     /// Parse `state_machine! { … }` source and run it through `parse_macro_body`.
@@ -1674,12 +1720,12 @@ mod tests {
     }
 
     #[test]
-    fn destructured_pattern_gets_br_and_spaces_end_to_end() {
-        // Regression: destructured match patterns must render with a `<br/>`
+    fn destructured_pattern_gets_line_break_and_spaces_end_to_end() {
+        // Regression: destructured match patterns must render with a
         // line break before the brace and a single space between fields. The
         // old `clean_tokens` pipeline produced the dense form
         // (`Foo{a,b,c,}`); the new normalize_source + format_label_for_mermaid
-        // pipeline must produce `Foo<br/>{ a, b, c }`. End-to-end through
+        // pipeline must produce `Foo\n{ a, b, c }`. End-to-end through
         // parse_macro_body → TransitionExtractor → format_label_for_mermaid.
         let src = r#"
             state_machine! {
@@ -1726,8 +1772,8 @@ mod tests {
             .map(|t| format_label_for_mermaid(&t.label))
             .collect();
 
-        let expected_single = "MyEvent#colon;#colon;Single<br/>{ x }";
-        let expected_multi = "MyEvent#colon;#colon;Multi<br/>{ a, b, c, d, e, f, g, h }";
+        let expected_single = "MyEvent::Single\n{ x }";
+        let expected_multi = "MyEvent::Multi\n{ a, b, c, d, e, f, g, h }";
 
         assert!(
             labels.iter().any(|l| l == expected_single),
