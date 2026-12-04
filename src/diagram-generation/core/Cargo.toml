@@ -1,0 +1,9 @@
+[package]
+name = "typed-fsm-diagram-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ra_ap_syntax = "0.0.336"
+serde = { version = "1.0", features = ["derive"], optional = true }
+mermaid-builder = { git = "https://github.com/matt-blg/mermaid-builder.git", rev = "2e96ce74f2fd6cb308803d35e11432c2fea4ff8d" }

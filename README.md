@@ -63,7 +63,7 @@ Enable the `concurrent` feature for interrupt-safe and thread-safe dispatch:
 | **Type-safe** | ✓ | ✓ | ✓ | ✓ |
 | **Dependencies** | 0⁶ | 3⁷ | 1 | 2⁷ |
 | **Async support** | ✗⁸ | ✓ | ✓ | ✗ |
-| **Diagram generation** | ✗ | ✗ | ✗ | ✓ |
+| **Diagram generation** | ✓ | ✗ | ✗ | ✓ |
 
 [t]: https://crates.io/crates/typed-fsm
 [st]: https://crates.io/crates/statig
@@ -113,7 +113,6 @@ Enable the `concurrent` feature for interrupt-safe and thread-safe dispatch:
 **Don't choose typed-fsm if you need:**
 - Native async/await support (hooks are synchronous)
 - Built-in hierarchical state machines (use composition instead)
-- Automatic state diagram generation
 
 ### Key Advantages of typed-fsm
 
