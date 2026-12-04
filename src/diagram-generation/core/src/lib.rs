@@ -172,7 +172,24 @@ pub fn format_label_for_mermaid(label: &TransitionLabel) -> String {
     let combined = if label.guards.is_empty() {
         events
     } else {
-        let guards = label.guards.join(" and ");
+        // Joined with `and`, so a guard with a top-level `or` needs
+        // parentheses to keep its meaning.
+        let guards = if label.guards.len() > 1 {
+            label
+                .guards
+                .iter()
+                .map(|g| {
+                    if has_top_level_or(g) {
+                        format!("({})", g)
+                    } else {
+                        g.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" and ")
+        } else {
+            label.guards.join(" and ")
+        };
         if events.is_empty() {
             format!("[ if {} ]", guards)
         } else {
@@ -182,6 +199,20 @@ pub fn format_label_for_mermaid(label: &TransitionLabel) -> String {
 
     // Visual: put destructured-field braces on their own line.
     combined.replace(" {", "\n{")
+}
+
+/// Whether a normalized guard has an ` or ` outside any brackets.
+fn has_top_level_or(guard: &str) -> bool {
+    let mut depth = 0i32;
+    for (i, c) in guard.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ' ' if depth == 0 && guard[i..].starts_with(" or ") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Negate an `if` condition for its `else` side: `a` → `!a`, `!a` → `a`,
@@ -300,31 +331,22 @@ fn type_mentions_transition(ty: &ast::Type) -> bool {
     }
 }
 
-/// Produce a canonical, whitespace-free key for `ty`, suitable for use in
+/// Produce a canonical, whitespace-free text for `ty`, suitable for use in
 /// alias / struct-field registries and the `resolve_type` chain.
 ///
-/// `PathType` segments are joined with `::` and *generic arguments are
-/// stripped* — so `Vec<MyFsm>` becomes `Vec`, not `Vec<MyFsm>`. Downstream
-/// the consumer takes the last `::` segment as the base type name; keeping
-/// generics in the key would defeat that.
+/// Generic arguments are kept (`Option<MyFsm>`), since a sub-FSM is often
+/// held as `Option<_>` or `Box<_>`; [`type_names`] pulls the names out.
 ///
 /// Reference wrappers are preserved (`&Foo` → `&Foo`) so aliases written
 /// with `&` semantics still match. For anything unusual the fallback is the
 /// raw whitespace-stripped source text.
 pub fn canonical_type_text(ty: &ast::Type) -> String {
     match ty {
-        ast::Type::PathType(p) => {
-            if let Some(path) = p.path() {
-                let segments: Vec<String> = path
-                    .segments()
-                    .filter_map(|s| s.name_ref().map(|n| n.text().to_string()))
-                    .collect();
-                if !segments.is_empty() {
-                    return segments.join("::");
-                }
-            }
-            ty.syntax().text().to_string().replace(' ', "")
-        }
+        ast::Type::PathType(_) => ty
+            .syntax()
+            .text()
+            .to_string()
+            .replace(char::is_whitespace, ""),
         ast::Type::RefType(r) => {
             let inner = r.ty().map(|t| canonical_type_text(&t)).unwrap_or_default();
             format!("&{}", inner)
@@ -448,88 +470,12 @@ impl<'a> TransitionExtractor<'a> {
     pub fn extract(&mut self, node: &SyntaxNode) {
         match_ast! {
             match node {
-                ast::MatchArm(it) => {
-                    let pat = it
-                        .pat()
-                        .map(|p| p.syntax().text().to_string())
-                        .unwrap_or_default();
-                    let pat_label = normalize_source(pat);
-
-                    let saved = self.current_label.clone();
-                    self.current_label.push_event(pat_label);
-
-                    if self.include_guards {
-                        // The guard node includes its `if` keyword; take only
-                        // the condition so the label doesn't read `if if`.
-                        if let Some(cond) = it.guard().and_then(|g| g.condition()) {
-                            let guard_str =
-                                normalize_source(cond.syntax().text().to_string());
-                            self.current_label.push_guard(guard_str);
-                        }
-                    }
-
-                    if let Some(expr) = it.expr() {
-                        self.extract(expr.syntax());
-                    }
-
-                    self.current_label = saved;
-                },
-                ast::IfExpr(it) => {
-                    let cond = it.condition();
-
-                    // Structural distinction: `if let Pat = expr` (a `LetExpr`)
-                    // is treated as an event-match, analogous to a `match` arm
-                    // pattern. Any other condition is a guard.
-                    let is_let_expr =
-                        matches!(cond.as_ref(), Some(ast::Expr::LetExpr(_)));
-
-                    let cond_str = cond
-                        .as_ref()
-                        .map(|c| normalize_source(c.syntax().text().to_string()))
-                        .unwrap_or_default();
-
-                    let saved = self.current_label.clone();
-
-                    // `if let` patterns are events, kept regardless of
-                    // `include_guards` just like match-arm patterns.
-                    let is_guard = !is_let_expr && self.include_guards && !cond_str.is_empty();
-                    if is_let_expr {
-                        self.current_label.push_event(cond_str.clone());
-                    } else if is_guard {
-                        self.current_label.push_guard(cond_str.clone());
-                    }
-
-                    if let Some(block) = it.then_branch() {
-                        self.extract(block.syntax());
-                    }
-                    self.current_label = saved.clone();
-
-                    if let Some(else_branch) = it.else_branch() {
-                        // The else branch runs when the condition is false.
-                        // An `if let` that didn't match adds nothing.
-                        if let (true, Some(cond)) = (is_guard, cond.as_ref()) {
-                            self.current_label.push_guard(negate_condition(cond));
-                        }
-                        match else_branch {
-                            ast::ElseBranch::Block(b) => self.extract(b.syntax()),
-                            ast::ElseBranch::IfExpr(e) => self.extract(e.syntax()),
-                        }
-                    }
-
-                    self.current_label = saved;
-                },
+                ast::MatchArm(it) => self.walk_match_arm(&it, Self::extract),
+                ast::IfExpr(it) => self.walk_if(&it, Self::extract),
                 ast::CallExpr(it) => {
                     if is_transition_to_call(&it) {
-                        if let Some(arg_list) = it.arg_list() {
-                            if let Some(arg) = arg_list.args().next() {
-                                if let Some(target) = self.extract_target_state(arg.syntax()) {
-                                    self.transitions.push(TransitionInfo {
-                                        source: self.source_state.clone(),
-                                        target,
-                                        label: self.current_label.clone(),
-                                    });
-                                }
-                            }
+                        if let Some(arg) = it.arg_list().and_then(|a| a.args().next()) {
+                            self.emit_targets(arg.syntax());
                         }
                     } else if let Some(expr) = it.expr() {
                         // Free-function call. The follow site re-resolves
@@ -559,6 +505,117 @@ impl<'a> TransitionExtractor<'a> {
                     for child in node.children() {
                         self.extract(&child);
                     }
+                }
+            }
+        }
+    }
+
+    /// Visit a match arm's body with its pattern pushed as an event and its
+    /// guard as a guard.
+    fn walk_match_arm(&mut self, it: &ast::MatchArm, visit: fn(&mut Self, &SyntaxNode)) {
+        let saved = self.current_label.clone();
+        let pat = it
+            .pat()
+            .map(|p| p.syntax().text().to_string())
+            .unwrap_or_default();
+        self.current_label.push_event(normalize_source(pat));
+
+        if self.include_guards {
+            // The guard node includes its `if` keyword; take only the
+            // condition so the label doesn't read `if if`.
+            if let Some(cond) = it.guard().and_then(|g| g.condition()) {
+                self.current_label
+                    .push_guard(normalize_source(cond.syntax().text().to_string()));
+            }
+        }
+
+        if let Some(expr) = it.expr() {
+            visit(self, expr.syntax());
+        }
+        self.current_label = saved;
+    }
+
+    /// Visit an `if`'s branches: the then-branch under its condition, the
+    /// else-branch under the negated condition.
+    fn walk_if(&mut self, it: &ast::IfExpr, visit: fn(&mut Self, &SyntaxNode)) {
+        let cond = it.condition();
+
+        // A helper called in the condition can supply the transition, as in
+        // `if let Some(t) = check(ctx) { return t; }`.
+        if let Some(cond) = &cond {
+            self.extract(cond.syntax());
+        }
+
+        // Structural distinction: `if let Pat = expr` (a `LetExpr`) is
+        // treated as an event-match, analogous to a `match` arm pattern. Any
+        // other condition is a guard.
+        let is_let_expr = matches!(cond.as_ref(), Some(ast::Expr::LetExpr(_)));
+        let cond_str = cond
+            .as_ref()
+            .map(|c| normalize_source(c.syntax().text().to_string()))
+            .unwrap_or_default();
+
+        let saved = self.current_label.clone();
+
+        // `if let` patterns are events, kept regardless of `include_guards`
+        // just like match-arm patterns.
+        let is_guard = !is_let_expr && self.include_guards && !cond_str.is_empty();
+        if is_let_expr {
+            self.current_label.push_event(cond_str.clone());
+        } else if is_guard {
+            self.current_label.push_guard(cond_str.clone());
+        }
+
+        if let Some(block) = it.then_branch() {
+            visit(self, block.syntax());
+        }
+        self.current_label = saved.clone();
+
+        if let Some(else_branch) = it.else_branch() {
+            // The else branch runs when the condition is false. An `if let`
+            // that didn't match adds nothing.
+            if let (true, Some(cond)) = (is_guard, cond.as_ref()) {
+                self.current_label.push_guard(negate_condition(cond));
+            }
+            match else_branch {
+                ast::ElseBranch::Block(b) => visit(self, b.syntax()),
+                ast::ElseBranch::IfExpr(e) => visit(self, e.syntax()),
+            }
+        }
+        self.current_label = saved;
+    }
+
+    /// Emit an edge for each state the argument of `Transition::To` can
+    /// evaluate to, including `if`/`match`/block expressions such as
+    /// `Transition::To(if ok { F::Done } else { F::Fail })`.
+    fn emit_targets(&mut self, node: &SyntaxNode) {
+        let Some(expr) = ast::Expr::cast(node.clone()) else {
+            return;
+        };
+        match expr {
+            ast::Expr::IfExpr(it) => self.walk_if(&it, Self::emit_targets),
+            ast::Expr::MatchExpr(it) => {
+                for arm in it.match_arm_list().into_iter().flat_map(|l| l.arms()) {
+                    self.walk_match_arm(&arm, Self::emit_targets);
+                }
+            }
+            ast::Expr::BlockExpr(b) => {
+                if let Some(tail) = b.stmt_list().and_then(|l| l.tail_expr()) {
+                    self.emit_targets(tail.syntax());
+                }
+            }
+            ast::Expr::ParenExpr(p) => {
+                if let Some(inner) = p.expr() {
+                    self.emit_targets(inner.syntax());
+                }
+            }
+            _ => {
+                if let Some(target) = self.extract_target_state(node) {
+                    self.transitions.push(TransitionInfo {
+                        source: self.source_state.clone(),
+                        target,
+                        label: self.current_label.clone(),
+                    });
                 }
             }
         }
@@ -722,7 +779,19 @@ impl SubFsmExtractor {
                         }
                     },
                     ast::FieldExpr(it) => {
-                        if let Some(name) = it.name_ref() {
+                        // Assigning a field (`ctx.child = None;`) doesn't run
+                        // the sub-FSM it holds, so it isn't a use.
+                        let is_assigned = it
+                            .syntax()
+                            .parent()
+                            .and_then(ast::BinExpr::cast)
+                            .is_some_and(|bin| {
+                                matches!(
+                                    bin.op_kind(),
+                                    Some(ast::BinaryOp::Assignment { op: None })
+                                ) && bin.lhs().is_some_and(|lhs| lhs.syntax() == it.syntax())
+                            });
+                        if let (false, Some(name)) = (is_assigned, it.name_ref()) {
                             self.context_fields.insert(name.text().to_string());
                         }
                     },
@@ -798,19 +867,16 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Join `tokens` back into a single source-text string, using the same
-/// spacing rule the original cursor-based parser used: a single space between
-/// adjacent non-punct tokens. The result is whitespace-stripped (no leading,
-/// trailing, or multiple spaces) and re-parseable by ra_ap_syntax.
-fn reconstruct_tokens(tokens: &[SyntaxToken]) -> String {
-    let mut out = String::new();
-    for (i, tok) in tokens.iter().enumerate() {
-        out.push_str(tok.text());
-        if i + 1 < tokens.len() && !tokens[i + 1].kind().is_punct() && !tok.kind().is_punct() {
-            out.push(' ');
-        }
-    }
-    out
+/// The original source text spanning `tokens`, comments and spacing
+/// included. Rejoining tokens instead can change the code: dropping the
+/// space in `_ if` or `/ *` turns them into `_if` or a `/*` comment.
+fn source_text(tokens: &[SyntaxToken], tree_text: &str, tree_start: usize) -> String {
+    let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
+        return String::new();
+    };
+    let start = usize::from(first.text_range().start()) - tree_start;
+    let end = usize::from(last.text_range().end()) - tree_start;
+    tree_text[start..end].to_string()
 }
 
 /// Consume a balanced `{ … }` span from the cursor and return the
@@ -849,7 +915,7 @@ struct StateHooks {
     exit: Option<String>,
 }
 
-/// Structurally parse a state body `{ entry: …, process: …, exit: … }` by
+/// Structurally parse a state body `{ entry: … process: … exit: … }` by
 /// wrapping its tokens in a synthetic struct-literal expression, handing it
 /// to ra_ap_syntax, and walking the resulting `RecordExpr`. Each closure
 /// hook is returned as its full source text (`|args| { body }`).
@@ -857,9 +923,8 @@ struct StateHooks {
 /// Replaces the old `j`-index lifecycle loop. The wrap is `let _ = _S { … };`
 /// inside a dummy `fn _f() { … }` so the macro body's struct-literal-shaped
 /// syntax becomes a real `ast::RecordExpr` we can walk.
-fn parse_state_body_hooks(tokens: &[SyntaxToken]) -> StateHooks {
+fn parse_state_body_hooks(body_text: &str) -> StateHooks {
     let mut hooks = StateHooks::default();
-    let body_text = reconstruct_tokens(tokens);
     let wrapped = format!("fn _f() {{ let _ = _S {}; }}", body_text);
     let parse = SourceFile::parse(&wrapped, Edition::Edition2021);
     let Some(record) = parse
@@ -893,9 +958,8 @@ fn parse_state_body_hooks(tokens: &[SyntaxToken]) -> StateHooks {
 /// its tokens in a synthetic struct declaration and walking the resulting
 /// `RecordFieldList`. Field types pass through `canonical_type_text` so
 /// downstream alias and registry lookups see the same canonical form.
-fn parse_state_fields(tokens: &[SyntaxToken]) -> Vec<(String, String)> {
+fn parse_state_fields(fields_text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let fields_text = reconstruct_tokens(tokens);
     let wrapped = format!("struct _S {};", fields_text);
     let parse = SourceFile::parse(&wrapped, Edition::Edition2021);
     let Some(s) = parse
@@ -929,6 +993,10 @@ pub fn parse_macro_body(token_tree: ast::TokenTree) -> Result<FsmDefinition, Par
         .filter_map(|it| it.into_token())
         .filter(|t| t.kind() != SyntaxKind::WHITESPACE && t.kind() != SyntaxKind::COMMENT)
         .collect();
+
+    let tree_text = token_tree.syntax().text().to_string();
+    let tree_start = usize::from(token_tree.syntax().text_range().start());
+    let source = |range: &[SyntaxToken]| source_text(range, &tree_text, tree_start);
 
     let mut c = Cursor::new(&tokens);
     c.eat(T!['{']);
@@ -968,18 +1036,18 @@ pub fn parse_macro_body(token_tree: ast::TokenTree) -> Result<FsmDefinition, Par
                     // Optional `{ field: type, … }` field list — structural
                     // parse via a synthetic `struct _S { … };` wrapper.
                     let fields = if let Some((fs, fe)) = consume_balanced_braces(&mut c) {
-                        parse_state_fields(&tokens[fs..fe])
+                        parse_state_fields(&source(&tokens[fs..fe]))
                     } else {
                         Vec::new()
                     };
 
                     c.eat_fat_arrow();
 
-                    // State body `{ entry: …, process: …, exit: … }` —
+                    // State body `{ entry: … process: … exit: … }` —
                     // structural parse via a synthetic `let _ = _S { … };`
                     // wrapper.
                     if let Some((bs, be)) = consume_balanced_braces(&mut c) {
-                        let hooks = parse_state_body_hooks(&tokens[bs..be]);
+                        let hooks = parse_state_body_hooks(&source(&tokens[bs..be]));
                         if let Some(process_block) = hooks.process {
                             states.push(StateDefinition {
                                 name: state_name,
@@ -1101,26 +1169,25 @@ where
     let mut found = BTreeSet::new();
 
     // State fields: `Running { child: ChildFsm }` holds a sub-FSM directly.
-    // Field types are already canonical type text, not source to re-parse.
     for (_, f_type) in &state.fields {
-        found.insert(base_type_name(&resolve_type(f_type)));
+        add_type_names(&mut found, f_type, resolve_type);
     }
 
     // Explicit: any CamelCase path roots inside the macro body, resolved
-    // through type aliases. Stored as-resolved — caller may want to split
-    // on `::` to match against an unqualified FSM registry.
+    // through type aliases (`type V = crate::audio::Vol;` → `Vol`).
     for child in &extractor.discovered {
-        found.insert(resolve_type(child));
+        add_type_names(&mut found, child, resolve_type);
     }
 
     // Contextual: types of context-struct fields the FSM's code touches.
-    // Split on `::` so we match against base FSM names.
+    // The `Context:` type itself may be qualified, generic or an alias.
     if let Some(ctx_type) = fsm_context_type {
-        let ctx_name = resolve_type(&ctx_type.replace(' ', ""));
-        if let Some(fields) = context_struct_map.get(&ctx_name) {
+        let mut ctx_names = BTreeSet::new();
+        add_type_names(&mut ctx_names, ctx_type, resolve_type);
+        for fields in ctx_names.iter().filter_map(|n| context_struct_map.get(n)) {
             for field_name in &extractor.context_fields {
                 if let Some(type_name) = fields.get(field_name) {
-                    found.insert(base_type_name(&resolve_type(type_name)));
+                    add_type_names(&mut found, type_name, resolve_type);
                 }
             }
         }
@@ -1129,10 +1196,31 @@ where
     found
 }
 
-/// The bare type name of canonical type text: `&crate::m::Foo` → `Foo`.
-fn base_type_name(ty: &str) -> String {
-    let ty = ty.trim_start_matches('&');
-    ty.rsplit("::").next().unwrap_or(ty).to_string()
+/// Add the bare name of every type in the type text `ty` to `found`,
+/// following type aliases: `Option<Box<crate::m::Vol>>` adds `Option`,
+/// `Box` and `Vol`. Callers keep only the names of known FSMs or structs.
+fn add_type_names<F>(found: &mut BTreeSet<String>, ty: &str, resolve_type: F)
+where
+    F: Fn(&str) -> String + Copy,
+{
+    fn walk<F: Fn(&str) -> String>(found: &mut BTreeSet<String>, ty: &str, resolve: &F, depth: u8) {
+        for name in type_names(ty) {
+            let resolved = resolve(name);
+            if resolved == name || depth >= 8 {
+                found.insert(name.to_string());
+            } else {
+                walk(found, &resolved, resolve, depth + 1);
+            }
+        }
+    }
+    walk(found, ty, &resolve_type, 0);
+}
+
+/// The CamelCase identifiers in a type's text, which are the type names;
+/// module segments and lifetimes are lowercase.
+fn type_names(ty: &str) -> impl Iterator<Item = &str> {
+    ty.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|s| s.chars().next().is_some_and(char::is_uppercase) && *s != "Self")
 }
 
 /// Collect every FSM-like name referenced anywhere across all states of `fsm`.
@@ -1455,8 +1543,8 @@ mod tests {
                         process: |_ctx, _evt| { Transition::None }
                     },
                     Running { speed: u32 } => {
-                        entry: |_ctx| {},
-                        process: |_ctx, _evt| { Transition::To(Self::Idle) },
+                        entry: |_ctx| {}
+                        process: |_ctx, _evt| { Transition::To(Self::Idle) }
                         exit: |_ctx| {}
                     }
                 }
@@ -1580,14 +1668,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_type_text_strips_generics() {
-        // Generics on the path segment are dropped — what we want as a
-        // registry key is the *base* type, since downstream takes the last
-        // `::` segment.
-        assert_eq!(canonical_type_text(&parse_type("Vec<MyFsm>")), "Vec");
+    fn canonical_type_text_keeps_generics() {
+        // A sub-FSM is often held as `Option<_>` or `Box<_>`, so generic
+        // arguments must survive for `type_names` to find it.
+        assert_eq!(canonical_type_text(&parse_type("Vec<MyFsm>")), "Vec<MyFsm>");
         assert_eq!(
             canonical_type_text(&parse_type("Result<Transition<Self>, Err>")),
-            "Result",
+            "Result<Transition<Self>,Err>",
         );
     }
 
@@ -1739,16 +1826,16 @@ mod tests {
 
     #[test]
     fn parse_macro_body_handles_multiple_lifecycle_hooks_per_state() {
-        // entry, process, exit all present + a comma between them + another
-        // state after — the lifecycle parser must terminate each block at the
-        // right point.
+        // entry, process, exit all present, written as `state_machine!`
+        // takes them (no commas between hooks), plus another state after —
+        // the lifecycle parser must terminate each block at the right point.
         let src = r#"
             state_machine! {
                 Name: TriHook,
                 States: {
                     Loaded => {
-                        entry: |_ctx| { let _x = 1; },
-                        process: |_ctx, _evt| { Transition::To(Self::Empty) },
+                        entry: |_ctx| { let _x = 1; }
+                        process: |_ctx, _evt| { Transition::To(Self::Empty) }
                         exit: |_ctx| { let _y = 2; }
                     },
                     Empty => {
@@ -1760,8 +1847,15 @@ mod tests {
         let fsm = parse_for_test(src).expect("multi-hook state should parse");
         let loaded = &fsm.states[0];
         assert_eq!(loaded.name, "Loaded");
-        assert!(loaded.entry_block.is_some());
-        assert!(loaded.exit_block.is_some());
+        assert!(loaded
+            .entry_block
+            .as_deref()
+            .is_some_and(|b| b.contains("_x = 1")));
+        assert!(loaded.process_block.contains("Self::Empty"));
+        assert!(loaded
+            .exit_block
+            .as_deref()
+            .is_some_and(|b| b.contains("_y = 2")));
         assert_eq!(fsm.states[1].name, "Empty");
     }
 
@@ -1923,7 +2017,7 @@ mod tests {
                 Name: NoArgs,
                 States: {
                     Only => {
-                        entry: || { let _z = 0; },
+                        entry: || { let _z = 0; }
                         process: |_c, _e| { Transition::None }
                     }
                 }
@@ -2063,11 +2157,11 @@ mod tests {
         );
         assert!(out.contains("S0 --> S1 : [ if ctx.a ]\n"), "{out}");
         assert!(
-            out.contains("S0 --> S2 : [ if !ctx.a and ctx.n#62;1 ]\n"),
+            out.contains("S0 --> S2 : [ if !ctx.a and ctx.n #62; 1 ]\n"),
             "{out}"
         );
         assert!(
-            out.contains("S0 --> S3 : [ if !ctx.a and !(ctx.n#62;1) ]\n"),
+            out.contains("S0 --> S3 : [ if !ctx.a and !(ctx.n #62; 1) ]\n"),
             "{out}"
         );
     }
@@ -2212,5 +2306,183 @@ mod tests {
         let out = hierarchical_diagram(&fsms);
         assert!(out.contains("state \"C1\" as S0_0\n"), "{out}");
         assert!(out.contains("state \"K\" as S1_0\n"), "{out}");
+    }
+
+    /// Referenced FSM names for the first FSM in `src`, given context
+    /// structs as `(name, [(field, type)])` and aliases as `(alias, type)`.
+    fn referenced_with(
+        src: &str,
+        structs: &[(&str, &[(&str, &str)])],
+        aliases: &[(&str, &str)],
+    ) -> BTreeSet<String> {
+        let fsms = parse_all_for_test(src);
+        let structs: HashMap<String, HashMap<String, String>> = structs
+            .iter()
+            .map(|(name, fields)| {
+                let fields = fields
+                    .iter()
+                    .map(|(f, ty)| (f.to_string(), canonical_type_text(&parse_type(ty))))
+                    .collect();
+                (name.to_string(), fields)
+            })
+            .collect();
+        let aliases: HashMap<String, String> = aliases
+            .iter()
+            .map(|(a, ty)| (a.to_string(), canonical_type_text(&parse_type(ty))))
+            .collect();
+        let resolve = |t: &str| aliases.get(t).cloned().unwrap_or_else(|| t.to_string());
+        collect_referenced_fsms(&fsms[0], &structs, resolve)
+    }
+
+    #[test]
+    fn wildcard_guard_and_division_by_deref_survive_parsing() {
+        // Rejoining tokens used to produce `_if` and a `/*` comment.
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    let r = ctx.x / *ctx.d;
+                    match evt {
+                        _ if ctx.armed => Transition::To(F::Done),
+                    }
+                } },
+                Done => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &FunctionRegistry::new(),
+        );
+        assert!(out.contains("S0 --> S1 : _<br>[ if ctx.armed ]\n"), "{out}");
+    }
+
+    #[test]
+    fn sub_fsm_inside_option_box_or_qualified_context_is_found() {
+        let src = r#"state_machine! { Name: Player, Context: crate::ctx::PCtx<'static>, States: {
+            Playing => { process: |ctx, evt| {
+                if let Some(v) = ctx.volume.as_mut() { v.dispatch(&mut (), evt); }
+                ctx.eq.dispatch(&mut (), evt);
+                Transition::None
+            } },
+        } }"#;
+        let refs = referenced_with(
+            src,
+            &[(
+                "PCtx",
+                &[("volume", "Option<Vol>"), ("eq", "Box<crate::audio::Eq>")],
+            )],
+            &[],
+        );
+        assert!(refs.contains("Vol"), "{refs:?}");
+        assert!(refs.contains("Eq"), "{refs:?}");
+    }
+
+    #[test]
+    fn clearing_a_sub_fsm_field_is_not_a_use() {
+        let fields: &[(&str, &str)] = &[("volume", "Option<Vol>")];
+        let refs = referenced_with(
+            r#"state_machine! { Name: Player, Context: PCtx, States: {
+                Stopped => {
+                    entry: |ctx| { ctx.volume = None; }
+                    process: |c, e| { Transition::None }
+                },
+            } }"#,
+            &[("PCtx", fields)],
+            &[],
+        );
+        assert!(!refs.contains("Vol"), "{refs:?}");
+    }
+
+    #[test]
+    fn sub_fsm_inside_option_state_field_is_found() {
+        let refs = referenced_with(
+            r#"state_machine! { Name: Top, States: {
+                Holding { child: Option<ChildFsm> } => { process: |c, e| { Transition::None } },
+            } }"#,
+            &[],
+            &[],
+        );
+        assert!(refs.contains("ChildFsm"), "{refs:?}");
+    }
+
+    #[test]
+    fn alias_to_qualified_path_resolves_to_the_fsm() {
+        let refs = referenced_with(
+            r#"state_machine! { Name: Top, States: {
+                Running => { process: |c, e| { let _ = V::Mid; Transition::None } },
+            } }"#,
+            &[],
+            &[("V", "crate::audio::Vol")],
+        );
+        assert!(refs.contains("Vol"), "{refs:?}");
+        assert!(!refs.contains("crate::audio::Vol"), "{refs:?}");
+    }
+
+    #[test]
+    fn transition_to_if_or_match_emits_an_edge_per_branch() {
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    match evt {
+                        E::Go => Transition::To(if ctx.ok { F::Done } else { F::Fail }),
+                        E::Pick => Transition::To(match ctx.n { 0 => F::Done, _ => F::Fail }),
+                    }
+                } },
+                Done => { process: |_c, _e| { Transition::None } },
+                Fail => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &FunctionRegistry::new(),
+        );
+        assert!(
+            out.contains("S0 --> S1 : E#58;#58;Go<br>[ if ctx.ok ]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("S0 --> S2 : E#58;#58;Go<br>[ if !ctx.ok ]\n"),
+            "{out}"
+        );
+        assert!(out.contains("S0 --> S1 : E#58;#58;Pick 0\n"), "{out}");
+        assert!(out.contains("S0 --> S2 : E#58;#58;Pick _\n"), "{out}");
+    }
+
+    #[test]
+    fn helper_called_in_an_if_condition_is_followed() {
+        let helper = parse_first_fn(
+            "fn check(c: &C) -> Option<Transition<F>> { Some(Transition::To(F::Done)) }",
+        );
+        let mut registry = FunctionRegistry::new();
+        let (name, info) = analyze_function(&helper).expect("fn has a name");
+        registry.record(name, info);
+
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    if let Some(t) = check(ctx) { return t; }
+                    Transition::None
+                } },
+                Done => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &registry,
+        );
+        assert!(out.contains("S0 --> S1 : (via check)\n"), "{out}");
+    }
+
+    #[test]
+    fn compound_guards_keep_their_meaning_when_joined() {
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    if ctx.a || ctx.b { if ctx.c { return Transition::To(F::Done); } }
+                    Transition::None
+                } },
+                Done => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &FunctionRegistry::new(),
+        );
+        assert!(out.contains("[ if (ctx.a or ctx.b) and ctx.c ]"), "{out}");
+    }
+
+    #[test]
+    fn has_top_level_or_ignores_bracketed_or() {
+        assert!(has_top_level_or("a or b"));
+        assert!(!has_top_level_or("!(a or b)"));
+        assert!(!has_top_level_or("f(a or b)"));
+        assert!(!has_top_level_or("ctx.order"));
     }
 }

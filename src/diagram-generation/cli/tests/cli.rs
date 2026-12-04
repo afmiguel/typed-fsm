@@ -32,12 +32,16 @@ impl Scratch {
         out
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        let output = Command::new(env!("CARGO_BIN_EXE_fsm-gen"))
+    fn run_raw(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_fsm-gen"))
             .args(args)
             .current_dir(&self.0)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let output = self.run_raw(args);
         assert!(
             output.status.success(),
             "fsm-gen failed:\n{}",
@@ -122,4 +126,87 @@ fn fsms_that_only_reference_each_other_still_get_a_diagram() {
     let out = s.read("out/Child/Child.mermaid");
     assert!(out.contains("state \"X\""), "{out}");
     assert!(out.contains("state \"A\""), "{out}");
+}
+
+const NESTED: &str = r#"
+    state_machine! { Name: Top, Context: PCtx, States: {
+        Running => { process: |ctx, evt| { ctx.volume.dispatch(&mut (), evt); Transition::None } } } }
+    state_machine! { Name: Vol, States: {
+        Low => { process: |_c, _e| { Transition::None } } } }
+"#;
+
+#[test]
+fn cleanup_removes_only_what_fsm_gen_generated() {
+    let s = Scratch::new("cleanup");
+    s.write("src/a.rs", NESTED);
+    s.write("src/ctx.rs", "struct PCtx { volume: Vol }");
+    // Hand-written files and empty directories in the output directory.
+    s.write("docs/arquitetura.mermaid", "graph TD; A-->B");
+    fs::create_dir_all(s.0.join("empty")).unwrap();
+    fs::create_dir_all(s.0.join(".git/refs/heads")).unwrap();
+
+    // Output into the project root, twice, as in the report.
+    s.run(&["--scan", "src", "--output", "."]);
+    assert!(s.read("Top/Top.mermaid").contains("state \"Low\""));
+    s.run(&["--scan", "src", "--output", "."]);
+
+    assert_eq!(s.read("docs/arquitetura.mermaid"), "graph TD; A-->B");
+    assert!(s.0.join("empty").is_dir());
+    assert!(s.0.join(".git/refs/heads").is_dir());
+    assert!(s.0.join("Top/Top.mermaid").is_file());
+
+    // Removing the FSM removes its diagrams and the directories made for them.
+    s.write("src/a.rs", "");
+    s.run(&["--scan", "src", "--output", "."]);
+    assert!(!s.0.join("Top").exists(), "{}", s.listing());
+    assert!(!s.0.join(".fsm-gen-manifest").exists(), "{}", s.listing());
+    assert_eq!(s.read("docs/arquitetura.mermaid"), "graph TD; A-->B");
+}
+
+#[test]
+fn cleanup_keeps_user_files_inside_generated_directories() {
+    let s = Scratch::new("cleanup-user-file");
+    s.write("src/a.rs", NESTED);
+    s.write("src/ctx.rs", "struct PCtx { volume: Vol }");
+    s.run(&["--scan", "src", "--output", "out"]);
+    s.write("out/Top/notes.md", "mine");
+    s.write("src/a.rs", "");
+    s.run(&["--scan", "src", "--output", "out"]);
+    assert_eq!(s.read("out/Top/notes.md"), "mine");
+    assert!(!s.0.join("out/Top/Top.mermaid").exists());
+}
+
+#[test]
+fn qualified_state_machine_macro_is_found() {
+    let s = Scratch::new("qualified-macro");
+    s.write(
+        "src/a.rs",
+        "typed_fsm::state_machine! { Name: F, States: { \
+         Only => { process: |_c, _e| { Transition::None } } } }",
+    );
+    s.run(&["--scan", "src", "--output", "out"]);
+    assert!(s.read("out/F/F.mermaid").contains("state \"Only\""));
+}
+
+#[test]
+fn missing_explicit_config_file_is_an_error() {
+    let s = Scratch::new("missing-config");
+    let output = s.run_raw(&["--config", "ci/does-not-exist.toml"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ci/does-not-exist.toml"), "{stderr}");
+}
+
+#[test]
+fn duplicate_struct_names_are_ambiguous_not_last_wins() {
+    let s = Scratch::new("duplicate-structs");
+    s.write("src/a.rs", NESTED);
+    s.write("src/ctx.rs", "struct PCtx { volume: Vol }");
+    s.write("src/zz_other.rs", "struct PCtx { unrelated: u8 }");
+    let output = s.run(&["--scan", "src", "--output", "out"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("struct `PCtx` is defined more than once"),
+        "{stderr}"
+    );
 }

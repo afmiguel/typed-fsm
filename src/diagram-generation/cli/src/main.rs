@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use clap::Parser;
 use ra_ap_syntax::{
     ast::{self, AstNode, HasName},
@@ -12,6 +13,8 @@ use typed_fsm_diagram_core::{
     generate_mermaid_simple, parse_macro_body, FsmDefinition, FunctionRegistry,
 };
 use walkdir::WalkDir;
+
+const DEFAULT_CONFIG: &str = ".typed-fsm.toml";
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None, rename_all = "snake_case")]
@@ -108,6 +111,11 @@ struct WorkspaceFinder {
     found_structs: HashMap<String, HashMap<String, String>>,
     found_functions: FunctionRegistry,
     found_aliases: HashMap<String, String>,
+    /// Struct and alias names defined more than once. They are looked up by
+    /// bare name, so a duplicate can't be resolved and is dropped instead of
+    /// letting the last file scanned win.
+    ambiguous_structs: BTreeSet<String>,
+    ambiguous_aliases: BTreeSet<String>,
 }
 
 impl WorkspaceFinder {
@@ -116,7 +124,13 @@ impl WorkspaceFinder {
             match_ast! {
                 match child {
                     ast::MacroCall(it) => {
-                        if it.path().is_some_and(|p| p.syntax().text() == "state_machine") {
+                        // Match the last segment, so `typed_fsm::state_machine!` counts.
+                        let is_state_machine = it
+                            .path()
+                            .and_then(|p| p.segment())
+                            .and_then(|s| s.name_ref())
+                            .is_some_and(|n| n.text() == "state_machine");
+                        if is_state_machine {
                             if let Some(token_tree) = it.token_tree() {
                                 match parse_macro_body(token_tree) {
                                     Ok(fsm) => {
@@ -162,13 +176,21 @@ impl WorkspaceFinder {
                                     }
                                 }
                             }
-                            self.found_structs.insert(struct_name, fields);
+                            if self.found_structs.insert(struct_name.clone(), fields).is_some() {
+                                self.ambiguous_structs.insert(struct_name);
+                            }
                         }
                     },
                     ast::TypeAlias(it) => {
                         if let (Some(name), Some(ty)) = (it.name(), it.ty()) {
-                            self.found_aliases
-                                .insert(name.text().to_string(), canonical_type_text(&ty));
+                            let alias = name.text().to_string();
+                            if self
+                                .found_aliases
+                                .insert(alias.clone(), canonical_type_text(&ty))
+                                .is_some()
+                            {
+                                self.ambiguous_aliases.insert(alias);
+                            }
                         }
                     },
                     ast::Fn(it) => {
@@ -203,42 +225,126 @@ fn process_file(path: &Path, finder: &mut WorkspaceFinder) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Walk `root` and delete every regular file ending in `.mermaid`, then
-/// remove any directories left empty. Touches nothing else, so a
-/// misconfigured `output_dir` pointing at an unintended place no longer
-/// destroys unrelated data.
-fn clean_stale_diagrams(root: &Path) -> anyhow::Result<()> {
-    if !root.exists() {
-        return Ok(());
-    }
-    // contents_first: delete files before their parent dirs.
-    for entry in WalkDir::new(root)
-        .contents_first(true)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        if entry.file_type().is_file() {
-            if path.extension().is_some_and(|ext| ext == "mermaid") {
-                let _ = fs::remove_file(path);
+/// Lists what the last run created under the output directory, one entry
+/// per line: `f <path>` for a file, `d <path>` for a directory.
+const MANIFEST: &str = ".fsm-gen-manifest";
+
+/// The output directory. On creation it removes exactly the files and
+/// directories the previous run recorded in its manifest; it never deletes
+/// anything else, wherever the output directory points. It then records
+/// what this run creates and writes a new manifest in [`Output::finish`].
+struct Output {
+    root: PathBuf,
+    files: BTreeSet<PathBuf>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+impl Output {
+    fn new(root: &Path) -> anyhow::Result<Self> {
+        let manifest = root.join(MANIFEST);
+        if let Ok(content) = fs::read_to_string(&manifest) {
+            println!(
+                "Removing diagrams from the previous run under: {}",
+                root.display()
+            );
+            let mut dirs = Vec::new();
+            for line in content.lines() {
+                let Some((kind, rel)) = line.split_once(' ') else {
+                    continue;
+                };
+                let Some(rel) = safe_relative(rel) else {
+                    continue;
+                };
+                match kind {
+                    "f" => {
+                        let _ = fs::remove_file(root.join(rel));
+                    }
+                    "d" => dirs.push(rel),
+                    _ => {}
+                }
             }
-        } else if entry.file_type().is_dir() && path != root {
-            // Only remove if empty — leaves unrelated subdirs alone.
-            let _ = fs::remove_dir(path);
+            // Deepest first; `remove_dir` leaves any directory that still
+            // holds something the user put there.
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            for dir in dirs {
+                let _ = fs::remove_dir(root.join(dir));
+            }
+            fs::remove_file(&manifest)?;
         }
+        fs::create_dir_all(root)?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            files: BTreeSet::new(),
+            dirs: BTreeSet::new(),
+        })
     }
-    Ok(())
+
+    /// Create `rel` and any missing parents, recording the ones created.
+    fn create_dir_all(&mut self, rel: &Path) -> anyhow::Result<()> {
+        let mut missing: Vec<&Path> = rel
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty() && !self.root.join(a).exists())
+            .collect();
+        missing.reverse();
+        for dir in missing {
+            fs::create_dir(self.root.join(dir))?;
+            self.dirs.insert(dir.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// Write the file at `rel`, creating its parents, and record it.
+    fn write(&mut self, rel: &Path, content: &str) -> anyhow::Result<PathBuf> {
+        if let Some(parent) = rel.parent() {
+            self.create_dir_all(parent)?;
+        }
+        let path = self.root.join(rel);
+        fs::write(&path, content)?;
+        self.files.insert(rel.to_path_buf());
+        Ok(path)
+    }
+
+    fn finish(self) -> anyhow::Result<()> {
+        if self.files.is_empty() && self.dirs.is_empty() {
+            return Ok(());
+        }
+        let mut manifest = String::new();
+        for file in &self.files {
+            manifest.push_str(&format!("f {}\n", file.display()));
+        }
+        for dir in &self.dirs {
+            manifest.push_str(&format!("d {}\n", dir.display()));
+        }
+        fs::write(self.root.join(MANIFEST), manifest)?;
+        Ok(())
+    }
+}
+
+/// A manifest path, if it stays inside the output directory.
+fn safe_relative(rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = PathBuf::from(rel);
+    let inside = !path.as_os_str().is_empty()
+        && path.components().all(|c| matches!(c, Component::Normal(_)));
+    inside.then_some(path)
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    let config_path = args.config.unwrap_or_else(|| ".typed-fsm.toml".to_string());
-    let config: Config = if Path::new(&config_path).exists() {
-        let content = fs::read_to_string(config_path)?;
-        toml::from_str(&content)?
-    } else {
-        Config::default()
+    // The default config file is optional; one passed with --config isn't.
+    let config: Config = match &args.config {
+        Some(path) => {
+            let content = fs::read_to_string(path)
+                .with_context(|| format!("reading config file `{}`", path))?;
+            toml::from_str(&content).with_context(|| format!("parsing config file `{}`", path))?
+        }
+        None if Path::new(DEFAULT_CONFIG).exists() => {
+            let content = fs::read_to_string(DEFAULT_CONFIG)?;
+            toml::from_str(&content)
+                .with_context(|| format!("parsing config file `{}`", DEFAULT_CONFIG))?
+        }
+        None => Config::default(),
     };
 
     let output_dir = args.output.unwrap_or(config.mermaid.output_dir.clone());
@@ -260,32 +366,47 @@ fn main() -> anyhow::Result<()> {
         found_structs: HashMap::new(),
         found_functions: FunctionRegistry::new(),
         found_aliases: HashMap::new(),
+        ambiguous_structs: BTreeSet::new(),
+        ambiguous_aliases: BTreeSet::new(),
     };
 
     if src_path.is_file() {
         process_file(src_path, &mut finder)?;
     } else {
-        for entry in WalkDir::new(src_path).into_iter().filter_map(|e| e.ok()) {
+        // Sorted, so warnings and output don't depend on directory order.
+        for entry in WalkDir::new(src_path)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
             if entry.path().extension().is_some_and(|ext| ext == "rs") {
                 process_file(entry.path(), &mut finder)?;
             }
         }
     }
 
-    if finder.found_fsms.is_empty() {
-        println!("No state_machine! macros found in the specified source.");
-        return Ok(());
+    for name in &finder.ambiguous_structs {
+        eprintln!(
+            "warning: struct `{}` is defined more than once; its fields are ignored",
+            name
+        );
+        finder.found_structs.remove(name);
+    }
+    for name in &finder.ambiguous_aliases {
+        eprintln!(
+            "warning: type alias `{}` is defined more than once; it is ignored",
+            name
+        );
+        finder.found_aliases.remove(name);
     }
 
-    // Clean start: drop only `.mermaid` files (and now-empty FSM subdirs)
-    // under the output directory. We deliberately do NOT `remove_dir_all` —
-    // that footgun has cost users data when the configured output_dir pointed
-    // somewhere unexpected. Leave unrelated files in place.
-    if Path::new(&output_dir).exists() {
-        println!("Cleaning stale .mermaid files under: {}", output_dir);
-        clean_stale_diagrams(Path::new(&output_dir))?;
+    // Remove what the previous run generated, and nothing else.
+    let mut output = Output::new(Path::new(&output_dir))?;
+
+    if finder.found_fsms.is_empty() {
+        println!("No state_machine! macros found in the specified source.");
+        return output.finish();
     }
-    fs::create_dir_all(&output_dir)?;
 
     println!(
         "Found {} FSM definitions, {} struct definitions, {} aliases, and {} functions.",
@@ -381,8 +502,7 @@ fn main() -> anyhow::Result<()> {
             dir_name = format!("{}-{}", base, n);
             n += 1;
         }
-        let fsm_output_dir = Path::new(&output_dir).join(&dir_name);
-        fs::create_dir_all(&fsm_output_dir)?;
+        let fsm_output_dir = PathBuf::from(&dir_name);
 
         let content = match config.mermaid.mode {
             DiagramMode::Simple => {
@@ -398,8 +518,7 @@ fn main() -> anyhow::Result<()> {
             )?,
         };
 
-        let path = fsm_output_dir.join(format!("{}.mermaid", name));
-        fs::write(&path, content)?;
+        let path = output.write(&fsm_output_dir.join(format!("{}.mermaid", name)), &content)?;
         println!("Generated root: {}", path.display());
 
         let breakdown_context = BreakdownContext {
@@ -411,18 +530,23 @@ fn main() -> anyhow::Result<()> {
             resolve_type: resolve,
         };
 
+        let out = &mut output;
         match config.mermaid.breakdown {
-            BreakdownMode::Flat => save_breakdown(fsm, &breakdown_context, "breakdown", false)?,
-            BreakdownMode::Nested => save_breakdown(fsm, &breakdown_context, "breakdown", true)?,
+            BreakdownMode::Flat => {
+                save_breakdown(fsm, &breakdown_context, out, "breakdown", false)?
+            }
+            BreakdownMode::Nested => {
+                save_breakdown(fsm, &breakdown_context, out, "breakdown", true)?
+            }
             BreakdownMode::Both => {
-                save_breakdown(fsm, &breakdown_context, "breakdown_flat", false)?;
-                save_breakdown(fsm, &breakdown_context, "breakdown_nested", true)?;
+                save_breakdown(fsm, &breakdown_context, out, "breakdown_flat", false)?;
+                save_breakdown(fsm, &breakdown_context, out, "breakdown_nested", true)?;
             }
             BreakdownMode::None => {}
         }
     }
 
-    Ok(())
+    output.finish()
 }
 
 struct BreakdownContext<'a, F>
@@ -440,6 +564,7 @@ where
 fn save_breakdown<F>(
     fsm: &FsmDefinition,
     context: &BreakdownContext<'_, F>,
+    output: &mut Output,
     sub_dir: &str,
     nested: bool,
 ) -> anyhow::Result<()>
@@ -463,7 +588,6 @@ where
     }
 
     let target_dir = context.fsm_output_dir.join(sub_dir);
-    fs::create_dir_all(&target_dir)?;
 
     for sub_name in discovered {
         if let Some(sub_fsm) = context.all_fsms.get(&sub_name) {
@@ -479,8 +603,7 @@ where
             } else {
                 generate_mermaid_simple(sub_fsm, context.include_guards, context.function_registry)?
             };
-            let path = target_dir.join(format!("{}.mermaid", sub_name));
-            fs::write(path, content)?;
+            output.write(&target_dir.join(format!("{}.mermaid", sub_name)), &content)?;
         }
     }
     Ok(())
