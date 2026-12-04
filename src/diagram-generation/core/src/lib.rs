@@ -3,7 +3,7 @@ use ra_ap_syntax::{
     ast::{self, AstNode, HasArgList, HasGenericArgs, HasName},
     match_ast, Edition, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken, T,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug)]
 pub struct FsmDefinition {
@@ -184,6 +184,26 @@ pub fn format_label_for_mermaid(label: &TransitionLabel) -> String {
     combined.replace(" {", "\n{")
 }
 
+/// Negate an `if` condition for its `else` side: `a` → `!a`, `!a` → `a`,
+/// and anything with an operator → `!(…)`. Decided on the syntax tree, since
+/// the normalized text doesn't always space operators (`ctx.n>1`).
+fn negate_condition(cond: &ast::Expr) -> String {
+    let text = |e: &ast::Expr| normalize_source(e.syntax().text().to_string());
+    match cond {
+        ast::Expr::PrefixExpr(p) if p.op_kind() == Some(ast::UnaryOp::Not) => {
+            p.expr().map(|inner| text(&inner)).unwrap_or_default()
+        }
+        ast::Expr::PathExpr(_)
+        | ast::Expr::FieldExpr(_)
+        | ast::Expr::MethodCallExpr(_)
+        | ast::Expr::CallExpr(_)
+        | ast::Expr::IndexExpr(_)
+        | ast::Expr::ParenExpr(_)
+        | ast::Expr::Literal(_) => format!("!{}", text(cond)),
+        _ => format!("!({})", text(cond)),
+    }
+}
+
 pub struct TransitionInfo {
     pub source: String,
     pub target: String,
@@ -201,7 +221,8 @@ pub struct FunctionInfo {
     /// Raw path text of each `Transition::To(target)` argument seen inside the
     /// body (e.g. `"Self::Idle"`, `"MyFsm::Ready"`). The follow site checks
     /// that the prefix matches its own FSM before emitting an edge.
-    pub transition_targets: HashSet<String>,
+    /// Ordered so the generated edges come out in a stable order.
+    pub transition_targets: BTreeSet<String>,
 }
 
 /// Registry of every function definition the scanner saw, keyed by short
@@ -368,7 +389,7 @@ pub fn analyze_function(func: &ast::Fn) -> Option<(String, FunctionInfo)> {
         .as_ref()
         .is_some_and(type_mentions_transition);
 
-    let mut transition_targets = HashSet::new();
+    let mut transition_targets = BTreeSet::new();
     if let Some(body) = func.body() {
         for descendant in body.syntax().descendants() {
             let Some(call) = ast::CallExpr::cast(descendant) else {
@@ -405,7 +426,6 @@ pub struct TransitionExtractor<'a> {
     pub transitions: Vec<TransitionInfo>,
     pub include_guards: bool,
     pub function_registry: &'a FunctionRegistry,
-    pub visited_functions: HashSet<String>,
 }
 
 impl<'a> TransitionExtractor<'a> {
@@ -422,7 +442,6 @@ impl<'a> TransitionExtractor<'a> {
             transitions: Vec::new(),
             include_guards,
             function_registry,
-            visited_functions: HashSet::new(),
         }
     }
 
@@ -471,18 +490,26 @@ impl<'a> TransitionExtractor<'a> {
 
                     let saved = self.current_label.clone();
 
-                    if !cond_str.is_empty() && self.include_guards {
-                        if is_let_expr {
-                            self.current_label.push_event(cond_str);
-                        } else {
-                            self.current_label.push_guard(cond_str);
-                        }
+                    // `if let` patterns are events, kept regardless of
+                    // `include_guards` just like match-arm patterns.
+                    let is_guard = !is_let_expr && self.include_guards && !cond_str.is_empty();
+                    if is_let_expr {
+                        self.current_label.push_event(cond_str.clone());
+                    } else if is_guard {
+                        self.current_label.push_guard(cond_str.clone());
                     }
 
                     if let Some(block) = it.then_branch() {
                         self.extract(block.syntax());
                     }
+                    self.current_label = saved.clone();
+
                     if let Some(else_branch) = it.else_branch() {
+                        // The else branch runs when the condition is false.
+                        // An `if let` that didn't match adds nothing.
+                        if let (true, Some(cond)) = (is_guard, cond.as_ref()) {
+                            self.current_label.push_guard(negate_condition(cond));
+                        }
                         match else_branch {
                             ast::ElseBranch::Block(b) => self.extract(b.syntax()),
                             ast::ElseBranch::IfExpr(e) => self.extract(e.syntax()),
@@ -548,11 +575,11 @@ impl<'a> TransitionExtractor<'a> {
     /// 3. The recorded `Transition::To(...)` target's path prefix matches
     ///    the FSM we're currently extracting for (or is `Self::...`).
     ///    Targets that mention a different FSM are skipped.
+    ///
+    /// Every call site is followed, so a helper called from two match arms
+    /// yields an edge per arm. The registry holds precomputed targets and
+    /// this never recurses, so no visited set is needed.
     fn follow_function(&mut self, func_name: &str) {
-        if !self.visited_functions.insert(func_name.to_string()) {
-            return;
-        }
-
         let Some(info) = self.function_registry.lookup_unambiguous(func_name) else {
             return;
         };
@@ -665,21 +692,32 @@ impl SubFsmExtractor {
                         //
                         // Only multi-segment paths qualify: a bare `Idle` is
                         // most often a variant pattern, not a type reference.
-                        let mut segments = path.segments();
-                        if let (Some(first), Some(_)) = (segments.next(), segments.next()) {
-                            if let Some(name_ref) = first.name_ref() {
-                                let first_str = name_ref.text();
-                                let first_char = first_str.chars().next();
-                                if first_char.is_some_and(|c| c.is_uppercase())
-                                    && first_str != "Self"
-                                    && first_str != self.fsm_name.as_str()
-                                    && first_str != "Transition"
-                                    && first_str != "Option"
-                                    && first_str != "Result"
-                                    && first_str != "String"
-                                {
-                                    self.discovered.insert(first_str.to_string());
-                                }
+                        //
+                        // Every CamelCase segment counts, not just the root,
+                        // so module-qualified paths (`sub::ChildFsm::Idle`,
+                        // `crate::child::ChildFsm`) are found. A final segment
+                        // that follows a CamelCase one is the variant in
+                        // `Type::Variant`, so it is skipped.
+                        let segments: Vec<String> = path
+                            .segments()
+                            .filter_map(|s| s.name_ref().map(|n| n.text().to_string()))
+                            .collect();
+                        if segments.len() < 2 {
+                            continue;
+                        }
+                        let is_camel = |s: &str| s.chars().next().is_some_and(|c| c.is_uppercase());
+                        for (i, segment) in segments.iter().enumerate() {
+                            let is_variant = i + 1 == segments.len() && is_camel(&segments[i - 1]);
+                            if is_camel(segment)
+                                && !is_variant
+                                && segment != "Self"
+                                && segment != &self.fsm_name
+                                && !matches!(
+                                    segment.as_str(),
+                                    "Transition" | "Option" | "Result" | "String"
+                                )
+                            {
+                                self.discovered.insert(segment.clone());
                             }
                         }
                     },
@@ -1044,7 +1082,7 @@ pub fn collect_referenced_fsms_in_state<F>(
     state: &StateDefinition,
     context_struct_map: &HashMap<String, HashMap<String, String>>,
     resolve_type: F,
-) -> HashSet<String>
+) -> BTreeSet<String>
 where
     F: Fn(&str) -> String + Copy,
 {
@@ -1060,12 +1098,13 @@ where
         let parse = SourceFile::parse(exit, Edition::Edition2021);
         extractor.extract(parse.tree().syntax());
     }
-    for (_, f_type) in &state.fields {
-        let parse = SourceFile::parse(f_type, Edition::Edition2021);
-        extractor.extract(parse.tree().syntax());
-    }
+    let mut found = BTreeSet::new();
 
-    let mut found = HashSet::new();
+    // State fields: `Running { child: ChildFsm }` holds a sub-FSM directly.
+    // Field types are already canonical type text, not source to re-parse.
+    for (_, f_type) in &state.fields {
+        found.insert(base_type_name(&resolve_type(f_type)));
+    }
 
     // Explicit: any CamelCase path roots inside the macro body, resolved
     // through type aliases. Stored as-resolved — caller may want to split
@@ -1081,13 +1120,7 @@ where
         if let Some(fields) = context_struct_map.get(&ctx_name) {
             for field_name in &extractor.context_fields {
                 if let Some(type_name) = fields.get(field_name) {
-                    let resolved_type = resolve_type(type_name);
-                    let base_type = resolved_type
-                        .split("::")
-                        .last()
-                        .unwrap_or(&resolved_type)
-                        .to_string();
-                    found.insert(base_type);
+                    found.insert(base_type_name(&resolve_type(type_name)));
                 }
             }
         }
@@ -1096,17 +1129,23 @@ where
     found
 }
 
+/// The bare type name of canonical type text: `&crate::m::Foo` → `Foo`.
+fn base_type_name(ty: &str) -> String {
+    let ty = ty.trim_start_matches('&');
+    ty.rsplit("::").next().unwrap_or(ty).to_string()
+}
+
 /// Collect every FSM-like name referenced anywhere across all states of `fsm`.
 /// Convenience aggregator on top of [`collect_referenced_fsms_in_state`].
 pub fn collect_referenced_fsms<F>(
     fsm: &FsmDefinition,
     context_struct_map: &HashMap<String, HashMap<String, String>>,
     resolve_type: F,
-) -> HashSet<String>
+) -> BTreeSet<String>
 where
     F: Fn(&str) -> String + Copy,
 {
-    let mut found = HashSet::new();
+    let mut found = BTreeSet::new();
     for state in &fsm.states {
         found.extend(collect_referenced_fsms_in_state(
             &fsm.name,
@@ -1126,6 +1165,7 @@ fn populate_builder_hierarchical<F>(
     include_guards: bool,
     function_registry: &FunctionRegistry,
     resolve_type: F,
+    ancestors: &mut Vec<String>,
 ) -> Result<StateDiagramBuilder, DiagramError>
 where
     F: Fn(&str) -> String + Copy,
@@ -1148,8 +1188,15 @@ where
             resolve_type,
         );
 
+        // Skip FSMs already on the path from the root: FSMs that refer to
+        // each other would otherwise recurse until the stack overflows.
+        let mut inner = Vec::new();
         for sub_name in referenced {
+            if ancestors.contains(&sub_name) {
+                continue;
+            }
             if let Some(sub_fsm) = all_fsms.get(&sub_name) {
+                ancestors.push(sub_name.clone());
                 let sub_builder = populate_builder_hierarchical(
                     sub_fsm,
                     all_fsms,
@@ -1157,11 +1204,31 @@ where
                     include_guards,
                     function_registry,
                     resolve_type,
-                )?;
-                node_builder = node_builder
-                    .inner_diagram(StateDiagram::from(sub_builder))
-                    .map_err(build_err)?;
+                    ancestors,
+                );
+                ancestors.pop();
+                inner.push((sub_name, StateDiagram::from(sub_builder?)));
             }
+        }
+
+        // A state holds one inner diagram. With several sub-FSMs, nest each
+        // in its own state named after the FSM.
+        let inner_diagram = if inner.len() > 1 {
+            let mut wrapper = StateDiagramBuilder::default();
+            for (sub_name, diagram) in inner {
+                let sub_node = StateNodeBuilder::default()
+                    .label(&sub_name)
+                    .map_err(build_err)?
+                    .inner_diagram(diagram)
+                    .map_err(build_err)?;
+                wrapper.node(sub_node).map_err(build_err)?;
+            }
+            Some(StateDiagram::from(wrapper))
+        } else {
+            inner.pop().map(|(_, diagram)| diagram)
+        };
+        if let Some(diagram) = inner_diagram {
+            node_builder = node_builder.inner_diagram(diagram).map_err(build_err)?;
         }
 
         let node = builder.node(node_builder).map_err(build_err)?;
@@ -1216,6 +1283,7 @@ where
         include_guards,
         function_registry,
         resolve_type,
+        &mut vec![fsm.name.clone()],
     )?;
     Ok(StateDiagram::from(builder)
         .to_string()
@@ -1492,7 +1560,7 @@ mod tests {
             info.transition_targets,
             ["Self::Ready".to_string(), "MyFsm::Idle".to_string()]
                 .into_iter()
-                .collect::<HashSet<_>>(),
+                .collect::<BTreeSet<_>>(),
         );
     }
 
@@ -1926,5 +1994,223 @@ mod tests {
             parse_for_test(src).unwrap_err(),
             ParseError::StateMissingProcessBlock("First".to_string()),
         );
+    }
+
+    /// Render `src` (one `state_machine!`) as a simple diagram.
+    fn simple_diagram(src: &str, registry: &FunctionRegistry) -> String {
+        let fsm = parse_for_test(src).expect("macro should parse");
+        generate_mermaid_simple(&fsm, true, registry).expect("diagram should build")
+    }
+
+    /// Parse every `state_machine!` in `src`.
+    fn parse_all_for_test(src: &str) -> Vec<FsmDefinition> {
+        SourceFile::parse(src, Edition::Edition2021)
+            .tree()
+            .syntax()
+            .descendants()
+            .filter_map(ast::MacroCall::cast)
+            .filter_map(|m| m.token_tree())
+            .map(|tt| parse_macro_body(tt).expect("macro should parse"))
+            .collect()
+    }
+
+    /// Render the first FSM in `fsms` as a hierarchical diagram, with no
+    /// context structs or aliases.
+    fn hierarchical_diagram(fsms: &[FsmDefinition]) -> String {
+        let all: HashMap<String, &FsmDefinition> =
+            fsms.iter().map(|f| (f.name.clone(), f)).collect();
+        generate_mermaid_hierarchical(
+            &fsms[0],
+            &all,
+            &HashMap::new(),
+            true,
+            &FunctionRegistry::new(),
+            |t: &str| t.to_string(),
+        )
+        .expect("diagram should build")
+    }
+
+    #[test]
+    fn else_branch_gets_the_negated_condition() {
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    if ctx.ready { Transition::To(Self::Run) } else { Transition::To(Self::Wait) }
+                } },
+                Run => { process: |_c, _e| { Transition::None } },
+                Wait => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &FunctionRegistry::new(),
+        );
+        assert!(out.contains("S0 --> S1 : [ if ctx.ready ]\n"), "{out}");
+        assert!(out.contains("S0 --> S2 : [ if !ctx.ready ]\n"), "{out}");
+    }
+
+    #[test]
+    fn else_if_chain_negates_each_earlier_condition() {
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    if ctx.a { Transition::To(Self::A) }
+                    else if ctx.n > 1 { Transition::To(Self::B) }
+                    else { Transition::To(Self::C) }
+                } },
+                A => { process: |_c, _e| { Transition::None } },
+                B => { process: |_c, _e| { Transition::None } },
+                C => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &FunctionRegistry::new(),
+        );
+        assert!(out.contains("S0 --> S1 : [ if ctx.a ]\n"), "{out}");
+        assert!(
+            out.contains("S0 --> S2 : [ if !ctx.a and ctx.n#62;1 ]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("S0 --> S3 : [ if !ctx.a and !(ctx.n#62;1) ]\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn negate_condition_forms() {
+        let negate = |src: &str| {
+            let file = SourceFile::parse(
+                &format!("fn _f() {{ let _ = {src}; }}"),
+                Edition::Edition2021,
+            );
+            let init = file
+                .tree()
+                .syntax()
+                .descendants()
+                .find_map(ast::LetStmt::cast)
+                .and_then(|l| l.initializer())
+                .expect("fixture has an initializer");
+            negate_condition(&init)
+        };
+        assert_eq!(negate("ctx.ready"), "!ctx.ready");
+        assert_eq!(negate("!ctx.ready"), "ctx.ready");
+        assert_eq!(
+            negate("ctx.users.contains(name)"),
+            "!ctx.users.contains(name)"
+        );
+        assert_eq!(negate("ctx.n>1"), "!(ctx.n>1)");
+        assert_eq!(negate("a && b"), "!(a and b)");
+    }
+
+    #[test]
+    fn if_let_event_is_kept_without_guards() {
+        let fsm = parse_for_test(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    if let E::Start = evt { Transition::To(Self::Run) } else { Transition::None }
+                } },
+                Run => { process: |_c, _e| { Transition::None } },
+            } }"#,
+        )
+        .expect("macro should parse");
+        let out = generate_mermaid_simple(&fsm, false, &FunctionRegistry::new())
+            .expect("diagram should build");
+        assert!(out.contains("S0 --> S1 : let E#58;#58;Start"), "{out}");
+    }
+
+    #[test]
+    fn helper_called_from_two_arms_yields_an_edge_per_arm() {
+        let helper = SourceFile::parse(
+            "fn handle(ctx: &mut C) -> Transition<F> { Transition::To(F::Done) }",
+            Edition::Edition2021,
+        )
+        .tree()
+        .syntax()
+        .descendants()
+        .find_map(ast::Fn::cast)
+        .expect("fixture has a fn");
+        let mut registry = FunctionRegistry::new();
+        let (name, info) = analyze_function(&helper).expect("fn has a name");
+        registry.record(name, info);
+
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    match evt {
+                        E::A => handle(ctx),
+                        E::B if ctx.x => handle(ctx),
+                        _ => Transition::None,
+                    }
+                } },
+                Done => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &registry,
+        );
+        assert!(out.contains("S0 --> S1 : E#58;#58;A\n"), "{out}");
+        assert!(
+            out.contains("S0 --> S1 : E#58;#58;B<br>[ if ctx.x ]\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn mutually_referencing_fsms_do_not_recurse_forever() {
+        let fsms = parse_all_for_test(
+            r#"
+            state_machine! { Name: Root, States: {
+                R => { process: |c, e| { let _ = Parent::A; Transition::None } } } }
+            state_machine! { Name: Parent, States: {
+                A => { process: |c, e| { let _ = Child::X; Transition::None } } } }
+            state_machine! { Name: Child, States: {
+                X => { process: |c, e| { let _ = Parent::A; Transition::None } } } }
+            "#,
+        );
+        let out = hierarchical_diagram(&fsms);
+        assert!(out.contains("state \"A\" as S0_0\n"), "{out}");
+        assert!(out.contains("state \"X\" as S0_0_0\n"), "{out}");
+        assert!(
+            !out.contains("S0_0_0_0"),
+            "Parent nested inside Child again:\n{out}"
+        );
+    }
+
+    #[test]
+    fn state_using_two_sub_fsms_nests_both_in_a_stable_order() {
+        let fsms = parse_all_for_test(
+            r#"
+            state_machine! { Name: Top, States: {
+                Running => { process: |c, e| {
+                    let _ = SensorFsm::S1;
+                    let _ = MotorFsm::M1;
+                    Transition::None
+                } } } }
+            state_machine! { Name: MotorFsm, States: { M1 => { process: |c, e| { Transition::None } } } }
+            state_machine! { Name: SensorFsm, States: { S1 => { process: |c, e| { Transition::None } } } }
+            "#,
+        );
+        let out = hierarchical_diagram(&fsms);
+        let motor = out.find("state \"MotorFsm\" as S0_0\n");
+        let sensor = out.find("state \"SensorFsm\" as S0_1\n");
+        assert!(motor.is_some() && sensor.is_some(), "{out}");
+        assert!(out.contains("state \"M1\" as S0_0_0\n"), "{out}");
+        assert!(out.contains("state \"S1\" as S0_1_0\n"), "{out}");
+    }
+
+    #[test]
+    fn sub_fsms_in_state_fields_and_module_paths_are_found() {
+        let fsms = parse_all_for_test(
+            r#"
+            state_machine! { Name: Top, States: {
+                Holding { child: ChildFsm } => { process: |c, e| { Transition::None } },
+                Pathed => { process: |c, e| { let _ = sub::OtherFsm::K; Transition::None } },
+            } }
+            state_machine! { Name: ChildFsm, States: { C1 => { process: |c, e| { Transition::None } } } }
+            state_machine! { Name: OtherFsm, States: { K => { process: |c, e| { Transition::None } } } }
+            "#,
+        );
+        let refs = collect_referenced_fsms(&fsms[0], &HashMap::new(), |t: &str| t.to_string());
+        assert!(refs.contains("ChildFsm"), "{refs:?}");
+        assert!(refs.contains("OtherFsm"), "{refs:?}");
+        assert!(!refs.contains("K"), "variant taken for a type: {refs:?}");
+
+        let out = hierarchical_diagram(&fsms);
+        assert!(out.contains("state \"C1\" as S0_0\n"), "{out}");
+        assert!(out.contains("state \"K\" as S1_0\n"), "{out}");
     }
 }

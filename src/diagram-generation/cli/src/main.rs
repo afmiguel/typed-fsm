@@ -4,9 +4,9 @@ use ra_ap_syntax::{
     match_ast, Edition, SourceFile,
 };
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use typed_fsm_diagram_core::{
     analyze_function, canonical_type_text, collect_referenced_fsms, generate_mermaid_hierarchical,
     generate_mermaid_simple, parse_macro_body, FsmDefinition, FunctionRegistry,
@@ -69,7 +69,7 @@ struct MermaidConfig {
     mode: DiagramMode,
     #[serde(default = "default_breakdown")]
     breakdown: BreakdownMode,
-    #[serde(default)]
+    #[serde(default = "default_include_guards")]
     include_guards: bool,
 }
 
@@ -80,7 +80,7 @@ impl Default for MermaidConfig {
             output_dir: default_output_dir(),
             mode: default_mode(),
             breakdown: default_breakdown(),
-            include_guards: true,
+            include_guards: default_include_guards(),
         }
     }
 }
@@ -97,9 +97,14 @@ fn default_mode() -> DiagramMode {
 fn default_breakdown() -> BreakdownMode {
     BreakdownMode::Flat
 }
+fn default_include_guards() -> bool {
+    true
+}
 
 struct WorkspaceFinder {
     found_fsms: Vec<FsmDefinition>,
+    /// Source file of each entry in `found_fsms`, at the same index.
+    fsm_sources: Vec<PathBuf>,
     found_structs: HashMap<String, HashMap<String, String>>,
     found_functions: FunctionRegistry,
     found_aliases: HashMap<String, String>,
@@ -114,7 +119,10 @@ impl WorkspaceFinder {
                         if it.path().is_some_and(|p| p.syntax().text() == "state_machine") {
                             if let Some(token_tree) = it.token_tree() {
                                 match parse_macro_body(token_tree) {
-                                    Ok(fsm) => self.found_fsms.push(fsm),
+                                    Ok(fsm) => {
+                                        self.found_fsms.push(fsm);
+                                        self.fsm_sources.push(source_path.to_path_buf());
+                                    }
                                     Err(e) => eprintln!(
                                         "warning: failed to parse state_machine! macro in {}: {}",
                                         source_path.display(),
@@ -248,6 +256,7 @@ fn main() -> anyhow::Result<()> {
     );
     let mut finder = WorkspaceFinder {
         found_fsms: vec![],
+        fsm_sources: vec![],
         found_structs: HashMap::new(),
         found_functions: FunctionRegistry::new(),
         found_aliases: HashMap::new(),
@@ -286,37 +295,94 @@ fn main() -> anyhow::Result<()> {
         finder.found_functions.len()
     );
 
-    let fsm_map: HashMap<String, &FsmDefinition> = finder
-        .found_fsms
-        .iter()
-        .map(|f| (f.name.to_string(), f))
+    // FSMs are referenced by bare name, so a name defined more than once
+    // can't be resolved. Those are never nested; each one is drawn as its
+    // own root diagram instead, in a directory named after its source file.
+    let mut definitions_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, fsm) in finder.found_fsms.iter().enumerate() {
+        definitions_by_name.entry(&fsm.name).or_default().push(i);
+    }
+    for (name, indices) in &definitions_by_name {
+        if indices.len() > 1 {
+            let files: Vec<String> = indices
+                .iter()
+                .map(|&i| finder.fsm_sources[i].display().to_string())
+                .collect();
+            eprintln!(
+                "warning: FSM name `{}` is defined {} times ({}); it is drawn separately for each and never nested",
+                name,
+                indices.len(),
+                files.join(", "),
+            );
+        }
+    }
+    let fsm_map: HashMap<String, &FsmDefinition> = definitions_by_name
+        .values()
+        .filter(|indices| indices.len() == 1)
+        .map(|indices| {
+            let fsm = &finder.found_fsms[indices[0]];
+            (fsm.name.clone(), fsm)
+        })
         .collect();
 
-    // Identify Root FSMs (those not referenced by any other FSM)
+    let resolve = |t: &str| finder.resolve_type(t);
+
+    // Roots are the FSMs no other FSM nests.
     let mut all_children = HashSet::new();
     for fsm in &finder.found_fsms {
-        all_children.extend(collect_referenced_fsms(fsm, &finder.found_structs, |t| {
-            finder.resolve_type(t)
-        }));
+        all_children.extend(
+            collect_referenced_fsms(fsm, &finder.found_structs, resolve)
+                .into_iter()
+                .filter(|child| child != &fsm.name && fsm_map.contains_key(child)),
+        );
     }
-
-    let root_fsms: Vec<&FsmDefinition> = finder
-        .found_fsms
-        .iter()
-        .filter(|f| !all_children.contains(&f.name.to_string()))
+    let mut root_indices: Vec<usize> = (0..finder.found_fsms.len())
+        .filter(|&i| !all_children.contains(&finder.found_fsms[i].name))
         .collect();
+
+    // FSMs that only nest each other in a cycle have no root above them.
+    // Promote one per cycle, alphabetically, so none is left out.
+    let mut covered = BTreeSet::new();
+    for &i in &root_indices {
+        let fsm = &finder.found_fsms[i];
+        covered.insert(fsm.name.clone());
+        collect_all_subfsms(fsm, &fsm_map, &finder.found_structs, &mut covered, resolve);
+    }
+    for (name, fsm) in fsm_map.iter().collect::<BTreeMap<_, _>>() {
+        if covered.insert(name.clone()) {
+            collect_all_subfsms(fsm, &fsm_map, &finder.found_structs, &mut covered, resolve);
+            root_indices.push(definitions_by_name[name.as_str()][0]);
+        }
+    }
 
     println!(
         "Identified {} root FSM(s) for organization.",
-        root_fsms.len()
+        root_indices.len()
     );
 
-    for fsm in root_fsms {
+    let mut used_dirs = HashSet::new();
+    for i in root_indices {
+        let fsm = &finder.found_fsms[i];
         let name = fsm.name.to_string();
-        let fsm_output_dir = Path::new(&output_dir).join(&name);
+        let mut dir_name = name.clone();
+        if definitions_by_name[name.as_str()].len() > 1 {
+            let source = &finder.fsm_sources[i];
+            // Relative to the scanned directory; a scanned file strips to "".
+            let relative = match source.strip_prefix(src_path) {
+                Ok(rel) if !rel.as_os_str().is_empty() => rel,
+                _ => Path::new(source.file_name().unwrap_or_default()),
+            };
+            let stem = relative.with_extension("").display().to_string();
+            dir_name = format!("{}-{}", name, stem.replace(['/', '\\'], "-"));
+        }
+        let base = dir_name.clone();
+        let mut n = 2;
+        while !used_dirs.insert(dir_name.clone()) {
+            dir_name = format!("{}-{}", base, n);
+            n += 1;
+        }
+        let fsm_output_dir = Path::new(&output_dir).join(&dir_name);
         fs::create_dir_all(&fsm_output_dir)?;
-
-        let resolver = |t: &str| finder.resolve_type(t);
 
         let content = match config.mermaid.mode {
             DiagramMode::Simple => {
@@ -328,7 +394,7 @@ fn main() -> anyhow::Result<()> {
                 &finder.found_structs,
                 include_guards,
                 &finder.found_functions,
-                resolver,
+                resolve,
             )?,
         };
 
@@ -342,7 +408,7 @@ fn main() -> anyhow::Result<()> {
             fsm_output_dir: &fsm_output_dir,
             include_guards,
             function_registry: &finder.found_functions,
-            resolve_type: resolver,
+            resolve_type: resolve,
         };
 
         match config.mermaid.breakdown {
@@ -380,7 +446,7 @@ fn save_breakdown<F>(
 where
     F: Fn(&str) -> String + Copy,
 {
-    let mut discovered = HashSet::new();
+    let mut discovered = BTreeSet::new();
     collect_all_subfsms(
         fsm,
         context.all_fsms,
@@ -388,6 +454,9 @@ where
         &mut discovered,
         context.resolve_type,
     );
+
+    // In a cycle the root can be reached from its own sub-FSMs.
+    discovered.remove(&fsm.name);
 
     if discovered.is_empty() {
         return Ok(());
@@ -421,7 +490,7 @@ fn collect_all_subfsms<F>(
     fsm: &FsmDefinition,
     all_fsms: &HashMap<String, &FsmDefinition>,
     struct_map: &HashMap<String, HashMap<String, String>>,
-    discovered: &mut HashSet<String>,
+    discovered: &mut BTreeSet<String>,
     resolve_type: F,
 ) where
     F: Fn(&str) -> String + Copy,
