@@ -73,17 +73,17 @@ echo ""
 run_check "Rustfmt (code formatting)" "cargo fmt --all -- --check"
 
 # 2. Run clippy
-run_check "Clippy (linting)" "cargo clippy --all-targets --all-features -- -D warnings"
+run_check "Clippy (linting)" "cargo clippy --workspace --all-targets --all-features -- -D warnings"
 
 # 3. Run tests
 # Note: Tests must run with RUST_TEST_THREADS=1 when concurrent feature is enabled
 # because concurrent_tests.rs uses shared global static variables
 print_step "Test Suite (all tests)"
 if $VERBOSE; then
-    RUST_TEST_THREADS=1 cargo test --all-features
+    RUST_TEST_THREADS=1 cargo test --workspace --all-features
     print_success "Test Suite passed"
 else
-    if ! RUST_TEST_THREADS=1 cargo test --all-features --quiet > /dev/null 2>&1; then
+    if ! RUST_TEST_THREADS=1 cargo test --workspace --all-features --quiet > /dev/null 2>&1; then
         print_error "Test Suite failed"
         echo "Run with --verbose to see detailed errors"
         exit 1
