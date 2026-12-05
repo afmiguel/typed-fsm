@@ -7,6 +7,7 @@ use ra_ap_syntax::{
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use typed_fsm_diagram_core::{
     analyze_function, canonical_type_text, collect_referenced_fsms, generate_mermaid_hierarchical,
@@ -40,9 +41,17 @@ struct Args {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     include_guards: Option<bool>,
+
+    /// Take over an output directory that holds diagrams from a different
+    /// scan, removing them
+    #[arg(long)]
+    force: bool,
 }
 
+// Unknown keys are an error, so a misspelling such as `include-guards`
+// (the CLI flag's spelling) isn't silently ignored.
 #[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
     mermaid: MermaidConfig,
@@ -63,6 +72,7 @@ enum BreakdownMode {
 }
 
 #[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 struct MermaidConfig {
     #[serde(default = "default_scan_dir")]
     scan_dir: String,
@@ -218,31 +228,105 @@ impl WorkspaceFinder {
     }
 }
 
-fn process_file(path: &Path, finder: &mut WorkspaceFinder) -> anyhow::Result<()> {
-    let content = fs::read_to_string(path)?;
-    let parse = SourceFile::parse(&content, Edition::Edition2021);
-    finder.scan_node(parse.tree().syntax().clone(), path);
-    Ok(())
+/// Scan one file. A file that can't be read (missing permission, not UTF-8)
+/// is skipped with a warning rather than stopping the run.
+fn process_file(path: &Path, finder: &mut WorkspaceFinder) {
+    match fs::read_to_string(path) {
+        Ok(content) => {
+            let parse = SourceFile::parse(&content, Edition::Edition2021);
+            finder.scan_node(parse.tree().syntax().clone(), path);
+        }
+        Err(e) => eprintln!("warning: skipping {}: {}", path.display(), e),
+    }
 }
 
-/// Lists what the last run created under the output directory, one entry
-/// per line: `f <path>` for a file, `d <path>` for a directory.
+/// The manifest file in the output directory. Its first line names the
+/// scan that owns the directory, as a path relative to the output directory
+/// (`scan ../src`), so it stays valid when the repository moves. The other
+/// lines list what that scan generated: `f <path>` for a file, `d <path>` for
+/// a directory, relative to the output directory.
+///
+/// The manifest is also the lock. A run holds an exclusive OS lock on it from
+/// start to finish, so a second run on the same output directory fails right
+/// away instead of deleting files the first one is writing. The OS releases
+/// the lock when the process exits, even if it crashes, so there is never a
+/// stale lock to remove. The file is never deleted or replaced, and all
+/// writes go through the locked handle, since a lock belongs to one open file.
 const MANIFEST: &str = ".fsm-gen-manifest";
 
-/// The output directory. On creation it removes exactly the files and
-/// directories the previous run recorded in its manifest; it never deletes
-/// anything else, wherever the output directory points. It then records
-/// what this run creates and writes a new manifest in [`Output::finish`].
+/// The output directory, owned by one scan. On creation it removes exactly
+/// the files and directories the previous run recorded in its manifest, and
+/// never anything else: not files it didn't create, and nothing reached
+/// through a symlink. A different scan can't use the directory unless
+/// `force` is set, so two scans never delete each other's diagrams. It records what this run creates as it goes, saving
+/// the manifest after each step, so an interrupted run can still be cleaned
+/// up by the next one.
 struct Output {
     root: PathBuf,
+    manifest: PathBuf,
+    /// The open, locked manifest.
+    lock: fs::File,
+    /// The owning scan, relative to `root`.
+    scan: String,
     files: BTreeSet<PathBuf>,
     dirs: BTreeSet<PathBuf>,
 }
 
 impl Output {
-    fn new(root: &Path) -> anyhow::Result<Self> {
+    fn new(root: &Path, scan: &Path, force: bool) -> anyhow::Result<Self> {
+        fs::create_dir_all(root)?;
+        // Canonical, so `tests`, `./tests/` and its absolute path all name
+        // the same scan.
+        let scan = relative_path(&fs::canonicalize(scan)?, &fs::canonicalize(root)?);
         let manifest = root.join(MANIFEST);
-        if let Ok(content) = fs::read_to_string(&manifest) {
+        let mut lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&manifest)
+            .with_context(|| format!("opening {}", manifest.display()))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "another fsm-gen run is using {} (it holds a lock on {}); \
+                 wait for it to finish",
+                root.display(),
+                manifest.display(),
+            ),
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", manifest.display()))
+            }
+        }
+        let mut content = String::new();
+        lock.read_to_string(&mut content)
+            .with_context(|| format!("reading {}", manifest.display()))?;
+
+        let mut output = Self {
+            root: root.to_path_buf(),
+            manifest,
+            lock,
+            scan: scan.display().to_string(),
+            files: BTreeSet::new(),
+            dirs: BTreeSet::new(),
+        };
+
+        if !content.is_empty() {
+            let owner = content.lines().find_map(|l| l.strip_prefix("scan "));
+            if let Some(owner) = owner.filter(|o| *o != output.scan) {
+                if !force {
+                    anyhow::bail!(
+                        "{} holds diagrams generated from scan `{}` (a path relative to {}, \
+                         recorded in {}); use a different --output, or pass --force \
+                         to replace them",
+                        root.display(),
+                        owner,
+                        root.display(),
+                        output.manifest.display(),
+                    );
+                }
+                println!("Replacing diagrams generated from scan `{}`", owner);
+            }
             println!(
                 "Removing diagrams from the previous run under: {}",
                 root.display()
@@ -255,32 +339,61 @@ impl Output {
                 let Some(rel) = safe_relative(rel) else {
                     continue;
                 };
+                if output.through_symlink(&rel) {
+                    eprintln!(
+                        "warning: not removing {}: it is behind a symlink",
+                        root.join(&rel).display()
+                    );
+                    continue;
+                }
                 match kind {
-                    "f" => {
-                        let _ = fs::remove_file(root.join(rel));
-                    }
+                    "f" => match fs::remove_file(root.join(&rel)) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            eprintln!(
+                                "warning: could not remove {}: {}",
+                                root.join(&rel).display(),
+                                e
+                            );
+                            // Still ours; try again next run.
+                            output.files.insert(rel);
+                        }
+                        _ => {}
+                    },
                     "d" => dirs.push(rel),
                     _ => {}
                 }
             }
             // Deepest first; `remove_dir` leaves any directory that still
-            // holds something the user put there.
+            // holds something the user put there. Those stay in the
+            // manifest, so they go once they are empty.
             dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
             for dir in dirs {
-                let _ = fs::remove_dir(root.join(dir));
+                if fs::remove_dir(root.join(&dir)).is_err() && root.join(&dir).is_dir() {
+                    output.dirs.insert(dir);
+                }
             }
-            fs::remove_file(&manifest)?;
         }
-        fs::create_dir_all(root)?;
-        Ok(Self {
-            root: root.to_path_buf(),
-            files: BTreeSet::new(),
-            dirs: BTreeSet::new(),
-        })
+        output.save()?;
+        Ok(output)
+    }
+
+    /// Whether `rel`, or any directory on the way to it, is a symlink.
+    fn through_symlink(&self, rel: &Path) -> bool {
+        rel.ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .any(|a| {
+                fs::symlink_metadata(self.root.join(a)).is_ok_and(|m| m.file_type().is_symlink())
+            })
     }
 
     /// Create `rel` and any missing parents, recording the ones created.
     fn create_dir_all(&mut self, rel: &Path) -> anyhow::Result<()> {
+        if self.through_symlink(rel) {
+            anyhow::bail!(
+                "refusing to write under {}: it is behind a symlink",
+                self.root.join(rel).display()
+            );
+        }
         let mut missing: Vec<&Path> = rel
             .ancestors()
             .filter(|a| !a.as_os_str().is_empty() && !self.root.join(a).exists())
@@ -289,6 +402,7 @@ impl Output {
         for dir in missing {
             fs::create_dir(self.root.join(dir))?;
             self.dirs.insert(dir.to_path_buf());
+            self.save()?;
         }
         Ok(())
     }
@@ -298,26 +412,59 @@ impl Output {
         if let Some(parent) = rel.parent() {
             self.create_dir_all(parent)?;
         }
+        if self.through_symlink(rel) {
+            anyhow::bail!(
+                "refusing to write {}: it is a symlink",
+                self.root.join(rel).display()
+            );
+        }
+        // Recorded before writing, so a write cut short is cleaned up too.
+        self.files.insert(rel.to_path_buf());
+        self.save()?;
         let path = self.root.join(rel);
         fs::write(&path, content)?;
-        self.files.insert(rel.to_path_buf());
         Ok(path)
     }
 
-    fn finish(self) -> anyhow::Result<()> {
-        if self.files.is_empty() && self.dirs.is_empty() {
-            return Ok(());
-        }
-        let mut manifest = String::new();
+    /// Rewrite the manifest in place, through the locked handle.
+    fn save(&self) -> anyhow::Result<()> {
+        let mut manifest = format!("scan {}\n", self.scan);
         for file in &self.files {
             manifest.push_str(&format!("f {}\n", file.display()));
         }
         for dir in &self.dirs {
             manifest.push_str(&format!("d {}\n", dir.display()));
         }
-        fs::write(self.root.join(MANIFEST), manifest)?;
+        let mut file = &self.lock;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(manifest.as_bytes())
+            .with_context(|| format!("writing {}", self.manifest.display()))?;
         Ok(())
     }
+
+    fn finish(self) -> anyhow::Result<()> {
+        self.save()
+    }
+}
+
+/// `target` relative to `base`, both canonical: `/r/src` from `/r/out` is
+/// `../src`.
+fn relative_path(target: &Path, base: &Path) -> PathBuf {
+    let target: Vec<_> = target.components().collect();
+    let base: Vec<_> = base.components().collect();
+    let common = target.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    let mut rel = PathBuf::new();
+    for _ in common..base.len() {
+        rel.push("..");
+    }
+    for part in &target[common..] {
+        rel.push(part);
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    rel
 }
 
 /// A manifest path, if it stays inside the output directory.
@@ -371,16 +518,16 @@ fn main() -> anyhow::Result<()> {
     };
 
     if src_path.is_file() {
-        process_file(src_path, &mut finder)?;
+        process_file(src_path, &mut finder);
     } else {
         // Sorted, so warnings and output don't depend on directory order.
-        for entry in WalkDir::new(src_path)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if entry.path().extension().is_some_and(|ext| ext == "rs") {
-                process_file(entry.path(), &mut finder)?;
+        for entry in WalkDir::new(src_path).sort_by_file_name() {
+            match entry {
+                Ok(entry) if entry.path().extension().is_some_and(|ext| ext == "rs") => {
+                    process_file(entry.path(), &mut finder)
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("warning: skipping part of {}: {}", src_input, e),
             }
         }
     }
@@ -401,7 +548,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Remove what the previous run generated, and nothing else.
-    let mut output = Output::new(Path::new(&output_dir))?;
+    let mut output = Output::new(Path::new(&output_dir), src_path, args.force)?;
 
     if finder.found_fsms.is_empty() {
         println!("No state_machine! macros found in the specified source.");

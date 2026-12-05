@@ -32,8 +32,21 @@ never nests them inside other FSMs.
 
 `fsm-gen` records what it generates in a `.fsm-gen-manifest` file in the
 output directory. Each run first removes the files and directories listed
-there, and nothing else, so it is safe to point it at a directory that holds
-other files.
+there, and nothing else: not files it didn't create, and nothing behind a
+symlink. So it is safe to point it at a directory that holds other files.
+
+An output directory belongs to one scan path. Running a different scan into
+it is an error, so two scans never delete each other's diagrams; give each
+scan its own output directory, or pass `--force` to replace the previous
+scan's diagrams (for example after renaming the scanned directory). Diagrams
+written by versions of `fsm-gen` before the manifest existed aren't listed,
+so delete those once by hand.
+
+Only one run at a time can use an output directory: a run locks
+`.fsm-gen-manifest` until it exits, and a second run fails with "another
+fsm-gen run is using …". The lock is released even if a run crashes, and the
+next run removes whatever the crashed run had written. Locks may not work on
+network filesystems (NFS, SMB).
 
 Building the whole workspace (`cargo build --workspace`, `cargo test
 --workspace`) also needs Rust 1.95, since it includes `fsm-gen`.
