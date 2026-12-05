@@ -78,7 +78,7 @@ fn config_without_include_guards_keeps_guards_on() {
     let s = Scratch::new("config-default");
     s.write(
         "src/a.rs",
-        r#"state_machine! { Name: F, States: {
+        r#"state_machine! { Name: F, Context: C, Event: E, States: {
             Idle => { process: |ctx, evt| {
                 if ctx.ready { Transition::To(Self::Run) } else { Transition::None }
             } },
@@ -101,7 +101,7 @@ fn duplicate_fsm_names_get_separate_diagrams() {
         s.write(
             &format!("src/f{n}.rs"),
             &format!(
-                "state_machine! {{ Name: Session, States: {{ \
+                "state_machine! {{ Name: Session, Context: C, Event: E, States: {{ \
                  Only{n} => {{ process: |_c, _e| {{ Transition::None }} }} }} }}"
             ),
         );
@@ -119,9 +119,9 @@ fn fsms_that_only_reference_each_other_still_get_a_diagram() {
     s.write(
         "src/a.rs",
         r#"
-        state_machine! { Name: Parent, States: {
+        state_machine! { Name: Parent, Context: C, Event: E, States: {
             A => { process: |c, e| { let _ = Child::X; Transition::None } } } }
-        state_machine! { Name: Child, States: {
+        state_machine! { Name: Child, Context: C, Event: E, States: {
             X => { process: |c, e| { let _ = Parent::A; Transition::None } } } }
         "#,
     );
@@ -132,9 +132,9 @@ fn fsms_that_only_reference_each_other_still_get_a_diagram() {
 }
 
 const NESTED: &str = r#"
-    state_machine! { Name: Top, Context: PCtx, States: {
+    state_machine! { Name: Top, Context: PCtx, Event: E, States: {
         Running => { process: |ctx, evt| { ctx.volume.dispatch(&mut (), evt); Transition::None } } } }
-    state_machine! { Name: Vol, States: {
+    state_machine! { Name: Vol, Context: C, Event: E, States: {
         Low => { process: |_c, _e| { Transition::None } } } }
 "#;
 
@@ -191,7 +191,7 @@ fn qualified_state_machine_macro_is_found() {
     let s = Scratch::new("qualified-macro");
     s.write(
         "src/a.rs",
-        "typed_fsm::state_machine! { Name: F, States: { \
+        "typed_fsm::state_machine! { Name: F, Context: C, Event: E, States: { \
          Only => { process: |_c, _e| { Transition::None } } } }",
     );
     s.run(&["src", "--output-dir", "out"]);
@@ -249,8 +249,8 @@ fn files_from_an_interrupted_run_are_cleaned_up_later() {
     s.write(
         "src/a.rs",
         r#"
-        state_machine! { Name: Alpha, States: { A => { process: |_c, _e| { Transition::None } } } }
-        state_machine! { Name: Zeta, States: { Z => { process: |_c, _e| { Transition::None } } } }
+        state_machine! { Name: Alpha, Context: C, Event: E, States: { A => { process: |_c, _e| { Transition::None } } } }
+        state_machine! { Name: Zeta, Context: C, Event: E, States: { Z => { process: |_c, _e| { Transition::None } } } }
         "#,
     );
     // A directory where Zeta's diagram goes makes the run fail after Alpha.
@@ -270,11 +270,11 @@ fn a_second_scan_needs_force_to_take_over_an_output_directory() {
     let s = Scratch::new("owned-output");
     s.write(
         "one/a.rs",
-        "state_machine! { Name: One, States: { A => { process: |_c, _e| { Transition::None } } } }",
+        "state_machine! { Name: One, Context: C, Event: E, States: { A => { process: |_c, _e| { Transition::None } } } }",
     );
     s.write(
         "two/b.rs",
-        "state_machine! { Name: Two, States: { B => { process: |_c, _e| { Transition::None } } } }",
+        "state_machine! { Name: Two, Context: C, Event: E, States: { B => { process: |_c, _e| { Transition::None } } } }",
     );
     s.run(&["one", "--output-dir", "out"]);
     assert_eq!(
@@ -304,12 +304,12 @@ fn spellings_of_the_same_scan_path_are_one_scan() {
     let s = Scratch::new("scan-spellings");
     s.write(
         "src/a.rs",
-        "state_machine! { Name: Old, States: { A => { process: |_c, _e| { Transition::None } } } }",
+        "state_machine! { Name: Old, Context: C, Event: E, States: { A => { process: |_c, _e| { Transition::None } } } }",
     );
     s.run(&["src", "--output-dir", "out"]);
     s.write(
         "src/a.rs",
-        "state_machine! { Name: New, States: { A => { process: |_c, _e| { Transition::None } } } }",
+        "state_machine! { Name: New, Context: C, Event: E, States: { A => { process: |_c, _e| { Transition::None } } } }",
     );
     let absolute = s.0.join("src").display().to_string();
     s.run(&[&absolute, "--output-dir", "out"]);
@@ -323,13 +323,35 @@ fn unreadable_file_is_skipped_with_a_warning() {
     let s = Scratch::new("non-utf8");
     s.write(
         "src/a.rs",
-        "state_machine! { Name: F, States: { A => { process: |_c, _e| { Transition::None } } } }",
+        "state_machine! { Name: F, Context: C, Event: E, States: { A => { process: |_c, _e| { Transition::None } } } }",
     );
     fs::write(s.0.join("src/latin1.rs"), b"// caf\xe9\n").unwrap();
     let output = s.run(&["src", "--output-dir", "out"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("skipping") && stderr.contains("latin1.rs"),
+        "{stderr}"
+    );
+    assert!(s.0.join("out/F/F.mermaid").is_file());
+}
+
+#[test]
+fn invalid_files_and_macros_are_skipped_with_their_location() {
+    let s = Scratch::new("invalid");
+    s.write(
+        "src/a.rs",
+        "state_machine! { Name: F, Context: C, Event: E, States: { A => { process: |_c, _e| { Transition::None } } } }",
+    );
+    s.write("src/broken.rs", "fn f() {\n    let x = ;\n}\n");
+    s.write(
+        "src/macro.rs",
+        "state_machine! {\n    Name: G, Context: C, Event: E,\n    States: { A => { entry: |c| {} } }\n}\n",
+    );
+    let output = s.run(&["src", "--output-dir", "out"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("skipping src/broken.rs:2:13: "), "{stderr}");
+    assert!(
+        stderr.contains("failed to parse state_machine! macro at src/macro.rs:3:"),
         "{stderr}"
     );
     assert!(s.0.join("out/F/F.mermaid").is_file());
@@ -350,7 +372,7 @@ fn a_second_run_on_the_same_output_directory_fails() {
     let s = Scratch::new("locked");
     s.write(
         "src/a.rs",
-        "state_machine! { Name: F, States: { A => { process: |_c, _e| { Transition::None } } } }",
+        "state_machine! { Name: F, Context: C, Event: E, States: { A => { process: |_c, _e| { Transition::None } } } }",
     );
     s.run(&["src", "--output-dir", "out"]);
 

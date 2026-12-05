@@ -8,8 +8,8 @@ This is the recommended approach for generating documentation and CI artifacts. 
 
 ### Installation
 `fsm-gen` isn't published on crates.io. Install it from this repository; it
-needs Rust 1.95 or newer (its parser, `ra_ap_syntax`, requires it), while the
-`typed-fsm` library itself still supports Rust 1.75:
+needs Rust 1.89 or newer, while the `typed-fsm` library itself still supports
+Rust 1.75:
 ```bash
 cargo install --git https://github.com/afmiguel/typed-fsm fsm-gen
 ```
@@ -38,7 +38,8 @@ become guards, including early exits such as `if !ok { return
 Transition::None; }`. When a target can't be worked out (a value returned by
 a function, a `mut` variable, a method call, a helper name defined more than
 once), the edge is left out and `fsm-gen` prints a warning naming the state
-and the expression.
+and the expression. A file that isn't valid Rust, or a `state_machine!` it
+can't read, is skipped with a warning giving its location.
 
 Give the diagrams a directory of their own. `fsm-gen` records what it
 generates in a `.fsm-gen-manifest` file there, and each run first removes the
@@ -60,7 +61,7 @@ next run removes whatever the crashed run had written. Locks may not work on
 network filesystems (NFS, SMB).
 
 Building the whole workspace (`cargo build --workspace`, `cargo test
---workspace`) also needs Rust 1.95, since it includes `fsm-gen`.
+--workspace`) also needs Rust 1.89, since it includes `fsm-gen`.
 
 ### Configuration (`.typed-fsm.toml`)
 You can control the CLI's behavior globally by placing a `.typed-fsm.toml` file in your project root.
