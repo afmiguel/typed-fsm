@@ -77,19 +77,18 @@ fn build_err<E: std::fmt::Display>(e: E) -> DiagramError {
     DiagramError::Build(e.to_string())
 }
 
-/// Canonicalize a snippet of Rust source — collapse whitespace, expand
-/// short-form operators (`&&` → ` and `), tighten punctuation. Produces a
-/// string suitable for use as a logical event/guard fragment.
+/// Canonicalize a snippet of Rust source — collapse whitespace and tighten
+/// punctuation. Logical operators are left alone: [`label_text`] turns them
+/// into `and`/`or` on the syntax tree, where a closure's `||` can be told
+/// apart from a logical or.
 ///
 /// Presentation concerns live elsewhere: line breaks in
 /// [`format_label_for_mermaid`], Mermaid escapes in `mermaid-builder`.
 pub fn normalize_source(s: String) -> String {
     let mut res = s.replace(['\n', '\r'], " ");
 
-    // logical and comparison operators
+    // comparison operators
     res = res
-        .replace("&&", " and ")
-        .replace("||", " or ")
         .replace("==", " == ")
         .replace("!=", " != ")
         .replace(">=", " >= ")
@@ -99,8 +98,7 @@ pub fn normalize_source(s: String) -> String {
     res = res
         .replace("{", " { ")
         .replace("}", " } ")
-        .replace(",", " , ")
-        .replace("|", " | ");
+        .replace(",", " , ");
 
     // Normalize spaces
     let tokens: Vec<_> = res.split_whitespace().collect();
@@ -124,6 +122,26 @@ pub fn normalize_source(s: String) -> String {
         .replace("! ", "!");
 
     res.trim().to_string()
+}
+
+/// Label text for a syntax node: logical `&&`/`||` operators become
+/// `and`/`or`, then [`normalize_source`] tidies the spacing. Only operator
+/// tokens of a binary expression are replaced, so closure pipes (`|x|`,
+/// `|| x`) and double references (`&&x`) are kept as written.
+pub fn label_text(node: &SyntaxNode) -> String {
+    let mut out = String::new();
+    for token in node
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+    {
+        let is_operator = token.parent().and_then(ast::BinExpr::cast).is_some();
+        match token.kind() {
+            T![&&] if is_operator => out.push_str(" and "),
+            T![||] if is_operator => out.push_str(" or "),
+            _ => out.push_str(token.text()),
+        }
+    }
+    normalize_source(out)
 }
 
 /// A transition's label as two structured lists. Built up during extraction,
@@ -201,6 +219,21 @@ pub fn format_label_for_mermaid(label: &TransitionLabel) -> String {
     combined.replace(" {", "\n{")
 }
 
+/// Split a condition on its top-level `&&`s: `a && let P = x && b` →
+/// `[a, let P = x, b]`. A condition without `&&` is returned whole.
+fn and_chain(expr: ast::Expr) -> Vec<ast::Expr> {
+    if let ast::Expr::BinExpr(bin) = &expr {
+        if bin.op_kind() == Some(ast::BinaryOp::LogicOp(ast::LogicOp::And)) {
+            if let (Some(lhs), Some(rhs)) = (bin.lhs(), bin.rhs()) {
+                let mut parts = and_chain(lhs);
+                parts.extend(and_chain(rhs));
+                return parts;
+            }
+        }
+    }
+    vec![expr]
+}
+
 /// Whether a normalized guard has an ` or ` outside any brackets.
 fn has_top_level_or(guard: &str) -> bool {
     let mut depth = 0i32;
@@ -219,7 +252,7 @@ fn has_top_level_or(guard: &str) -> bool {
 /// and anything with an operator → `!(…)`. Decided on the syntax tree, since
 /// the normalized text doesn't always space operators (`ctx.n>1`).
 fn negate_condition(cond: &ast::Expr) -> String {
-    let text = |e: &ast::Expr| normalize_source(e.syntax().text().to_string());
+    let text = |e: &ast::Expr| label_text(e.syntax());
     match cond {
         ast::Expr::PrefixExpr(p) if p.op_kind() == Some(ast::UnaryOp::Not) => {
             p.expr().map(|inner| text(&inner)).unwrap_or_default()
@@ -233,6 +266,142 @@ fn negate_condition(cond: &ast::Expr) -> String {
         | ast::Expr::Literal(_) => format!("!{}", text(cond)),
         _ => format!("!({})", text(cond)),
     }
+}
+
+/// Parse a hook closure such as `|ctx, evt| { … }`. On its own it isn't a
+/// valid source file, and the parser's error recovery would lose the
+/// structure of its body, so it is parsed as an expression inside a function.
+fn parse_hook(hook: &str) -> ra_ap_syntax::Parse<SourceFile> {
+    SourceFile::parse(
+        &format!("fn _f() {{ let _ = {hook}; }}"),
+        Edition::Edition2021,
+    )
+}
+
+/// Whether a block always leaves the function, as in `{ return x; }` or
+/// `{ log(); panic!(); }`.
+fn block_diverges(block: &ast::BlockExpr) -> bool {
+    let Some(list) = block.stmt_list() else {
+        return false;
+    };
+    let last = list.tail_expr().or_else(|| {
+        list.statements().last().and_then(|s| match s {
+            ast::Stmt::ExprStmt(e) => e.expr(),
+            _ => None,
+        })
+    });
+    match last {
+        Some(ast::Expr::ReturnExpr(_)) => true,
+        Some(ast::Expr::MacroExpr(m)) => m
+            .macro_call()
+            .and_then(|c| c.path())
+            .and_then(|p| p.segment())
+            .and_then(|s| s.name_ref())
+            .is_some_and(|n| {
+                matches!(
+                    n.text().as_str(),
+                    "panic" | "unreachable" | "todo" | "unimplemented"
+                )
+            }),
+        Some(ast::Expr::BlockExpr(b)) => block_diverges(&b),
+        _ => false,
+    }
+}
+
+/// The value of local `name` as seen at `at`: the initializer of the nearest
+/// earlier `let name = …;` in an enclosing block. Fails, saying why, when
+/// that isn't a single known value.
+fn binding_value(name: &str, at: &SyntaxNode) -> Result<ast::Expr, &'static str> {
+    use ra_ap_syntax::ast::HasName;
+    let start = at.text_range().start();
+    for scope in at.ancestors() {
+        if let Some(list) = ast::StmtList::cast(scope.clone()) {
+            let earlier = list
+                .statements()
+                .filter(|s| s.syntax().text_range().end() <= start)
+                .collect::<Vec<_>>();
+            for stmt in earlier.into_iter().rev() {
+                let ast::Stmt::LetStmt(l) = stmt else {
+                    continue;
+                };
+                let Some(pat) = l.pat() else { continue };
+                let binds = pat
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::IdentPat::cast)
+                    .any(|p| p.name().is_some_and(|n| n.text() == name));
+                if !binds {
+                    continue;
+                }
+                return match pat {
+                    ast::Pat::IdentPat(p) if p.mut_token().is_some() => Err("is mutable"),
+                    ast::Pat::IdentPat(_) if l.let_else().is_none() => {
+                        l.initializer().ok_or("is assigned later")
+                    }
+                    _ => Err("comes from a pattern"),
+                };
+            }
+        }
+        // Bound by a closure, `fn`, `match` arm or `if let` pattern: a value
+        // only known at runtime.
+        let binds_here = ast::ClosureExpr::cast(scope.clone())
+            .and_then(|c| c.param_list())
+            .map(|l| l.syntax().clone())
+            .or_else(|| {
+                ast::Fn::cast(scope.clone())
+                    .and_then(|f| f.param_list())
+                    .map(|l| l.syntax().clone())
+            })
+            .or_else(|| {
+                ast::MatchArm::cast(scope.clone())
+                    .and_then(|a| a.pat())
+                    .map(|p| p.syntax().clone())
+            })
+            .is_some_and(|n| {
+                n.descendants()
+                    .filter_map(ast::IdentPat::cast)
+                    .any(|p| p.name().is_some_and(|n| n.text() == name))
+            });
+        if binds_here {
+            return Err("is a parameter or pattern binding");
+        }
+    }
+    Err("is bound by a pattern")
+}
+
+/// Problems found while working out `fsm`'s transitions, as messages: each
+/// one is an edge its diagrams leave out.
+pub fn transition_warnings(
+    fsm: &FsmDefinition,
+    function_registry: &FunctionRegistry,
+) -> Vec<String> {
+    let states: HashSet<&str> = fsm.states.iter().map(|s| s.name.as_str()).collect();
+    let mut warnings = Vec::new();
+    for state in &fsm.states {
+        let mut extractor = TransitionExtractor::new(
+            fsm.name.clone(),
+            state.name.clone(),
+            false,
+            function_registry,
+        );
+        let parse = parse_hook(&state.process_block);
+        extractor.extract(parse.tree().syntax());
+        for w in extractor.warnings {
+            warnings.push(format!("state `{}`: {}", state.name, w));
+        }
+        for t in extractor.transitions {
+            if !states.contains(t.target.as_str()) {
+                let w = format!(
+                    "state `{}`: `{}` is not a state of `{}`; edge omitted",
+                    state.name, t.target, fsm.name
+                );
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+            }
+        }
+    }
+    warnings
 }
 
 pub struct TransitionInfo {
@@ -249,11 +418,12 @@ pub struct FunctionInfo {
     /// `Transition`. Helpers that don't return `Transition<...>` can't
     /// possibly drive a state change, so we don't follow them.
     pub returns_transition: bool,
-    /// Raw path text of each `Transition::To(target)` argument seen inside the
-    /// body (e.g. `"Self::Idle"`, `"MyFsm::Ready"`). The follow site checks
-    /// that the prefix matches its own FSM before emitting an edge.
-    /// Ordered so the generated edges come out in a stable order.
-    pub transition_targets: BTreeSet<String>,
+    /// The function's body. A call site walks it like a `process` block,
+    /// so the helper's own `if`/`match` conditions end up on its edges.
+    pub body: Option<ast::BlockExpr>,
+    /// The type of the `impl` block the function is in, if any. `Self::X`
+    /// targets mean that type's states, not those of whichever FSM calls it.
+    pub impl_type: Option<String>,
 }
 
 /// Registry of every function definition the scanner saw, keyed by short
@@ -278,10 +448,15 @@ impl FunctionRegistry {
     /// definition matches — collisions return `None` so the caller can
     /// safely skip rather than picking arbitrarily.
     pub fn lookup_unambiguous(&self, name: &str) -> Option<&FunctionInfo> {
-        match self.by_name.get(name)?.as_slice() {
+        match self.lookup(name) {
             [single] => Some(single),
             _ => None,
         }
+    }
+
+    /// Every definition recorded under `name`.
+    pub fn lookup(&self, name: &str) -> &[FunctionInfo] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
     }
 
     pub fn len(&self) -> usize {
@@ -372,35 +547,9 @@ fn is_transition_to_call(call: &ast::CallExpr) -> bool {
     n >= 2 && segments[n - 2] == "Transition" && segments[n - 1] == "To"
 }
 
-/// Pull the full canonical path text of a variant constructor argument
-/// (`Self::Idle`, `MyFsm::Running`, `Idle`). Returns the segments joined by
-/// `::`. Rejects non-variant-shaped expressions and any path whose last
-/// segment doesn't start with an uppercase letter (function calls, locals).
-fn target_path_from_arg_expr(arg: &ast::Expr) -> Option<String> {
-    let path = match arg {
-        ast::Expr::PathExpr(p) => p.path()?,
-        ast::Expr::CallExpr(c) => match c.expr()? {
-            ast::Expr::PathExpr(p) => p.path()?,
-            _ => return None,
-        },
-        ast::Expr::RecordExpr(r) => r.path()?,
-        _ => return None,
-    };
-    let segments: Vec<String> = path
-        .segments()
-        .filter_map(|s| s.name_ref().map(|n| n.text().to_string()))
-        .collect();
-    let last = segments.last()?;
-    if !last.chars().next().is_some_and(|c| c.is_uppercase()) {
-        return None;
-    }
-    Some(segments.join("::"))
-}
-
 /// Inspect a function AST node and extract whatever's relevant for transition
-/// follow-through: its name, whether it returns `Transition<...>`, and the
-/// `Transition::To(...)` targets in its body. Returns `None` if the function
-/// has no name.
+/// follow-through: its name, whether it returns `Transition<...>`, and its
+/// body. Returns `None` if the function has no name.
 pub fn analyze_function(func: &ast::Fn) -> Option<(String, FunctionInfo)> {
     use ra_ap_syntax::ast::HasName;
     let name = func.name()?.text().to_string();
@@ -411,32 +560,23 @@ pub fn analyze_function(func: &ast::Fn) -> Option<(String, FunctionInfo)> {
         .as_ref()
         .is_some_and(type_mentions_transition);
 
-    let mut transition_targets = BTreeSet::new();
-    if let Some(body) = func.body() {
-        for descendant in body.syntax().descendants() {
-            let Some(call) = ast::CallExpr::cast(descendant) else {
-                continue;
-            };
-            if !is_transition_to_call(&call) {
-                continue;
-            }
-            let Some(args) = call.arg_list() else {
-                continue;
-            };
-            let Some(arg) = args.args().next() else {
-                continue;
-            };
-            if let Some(target) = target_path_from_arg_expr(&arg) {
-                transition_targets.insert(target);
-            }
-        }
-    }
+    let impl_type = func
+        .syntax()
+        .ancestors()
+        .find_map(ast::Impl::cast)
+        .and_then(|i| i.self_ty())
+        .and_then(|t| {
+            type_names(&canonical_type_text(&t))
+                .next()
+                .map(str::to_string)
+        });
 
     Some((
         name,
         FunctionInfo {
             returns_transition,
-            transition_targets,
+            body: func.body(),
+            impl_type,
         },
     ))
 }
@@ -448,6 +588,10 @@ pub struct TransitionExtractor<'a> {
     pub transitions: Vec<TransitionInfo>,
     pub include_guards: bool,
     pub function_registry: &'a FunctionRegistry,
+    /// Edges that had to be left out, and why.
+    pub warnings: Vec<String>,
+    /// Helpers being walked, innermost last, with the type of their `impl`.
+    following: Vec<(String, Option<String>)>,
 }
 
 impl<'a> TransitionExtractor<'a> {
@@ -464,6 +608,8 @@ impl<'a> TransitionExtractor<'a> {
             transitions: Vec::new(),
             include_guards,
             function_registry,
+            warnings: Vec::new(),
+            following: Vec::new(),
         }
     }
 
@@ -472,24 +618,23 @@ impl<'a> TransitionExtractor<'a> {
             match node {
                 ast::MatchArm(it) => self.walk_match_arm(&it, Self::extract),
                 ast::IfExpr(it) => self.walk_if(&it, Self::extract),
+                ast::StmtList(it) => self.walk_stmt_list(&it),
                 ast::CallExpr(it) => {
                     if is_transition_to_call(&it) {
                         if let Some(arg) = it.arg_list().and_then(|a| a.args().next()) {
                             self.emit_targets(arg.syntax());
                         }
-                    } else if let Some(expr) = it.expr() {
+                    } else if let Some(ast::Expr::PathExpr(callee)) = it.expr() {
                         // Free-function call. The follow site re-resolves
-                        // via the registry — name only, intentionally.
-                        let func_name = expr
-                            .syntax()
-                            .text()
-                            .to_string()
-                            .replace(' ', "")
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or("")
-                            .to_string();
-                        if !func_name.is_empty() {
+                        // via the registry — name only, intentionally. The
+                        // name comes from the last path segment, so
+                        // `helper::<T>(ctx)` resolves to `helper`.
+                        let func_name = callee
+                            .path()
+                            .and_then(|p| p.segment())
+                            .and_then(|s| s.name_ref())
+                            .map(|n| n.text().to_string());
+                        if let Some(func_name) = func_name {
                             self.follow_function(&func_name);
                         }
                     }
@@ -514,23 +659,50 @@ impl<'a> TransitionExtractor<'a> {
     /// guard as a guard.
     fn walk_match_arm(&mut self, it: &ast::MatchArm, visit: fn(&mut Self, &SyntaxNode)) {
         let saved = self.current_label.clone();
-        let pat = it
-            .pat()
-            .map(|p| p.syntax().text().to_string())
-            .unwrap_or_default();
-        self.current_label.push_event(normalize_source(pat));
+        if let Some(pat) = it.pat() {
+            self.current_label.push_event(label_text(pat.syntax()));
+        }
 
         if self.include_guards {
             // The guard node includes its `if` keyword; take only the
             // condition so the label doesn't read `if if`.
             if let Some(cond) = it.guard().and_then(|g| g.condition()) {
-                self.current_label
-                    .push_guard(normalize_source(cond.syntax().text().to_string()));
+                self.current_label.push_guard(label_text(cond.syntax()));
             }
         }
 
         if let Some(expr) = it.expr() {
             visit(self, expr.syntax());
+        }
+        self.current_label = saved;
+    }
+
+    /// Visit a block's statements in order. After an early exit such as
+    /// `if !ok { return Transition::None; }`, the rest of the block only runs
+    /// when the condition is false, so its transitions get that as a guard.
+    fn walk_stmt_list(&mut self, list: &ast::StmtList) {
+        let saved = self.current_label.clone();
+        for stmt in list.statements() {
+            self.extract(stmt.syntax());
+            let ast::Stmt::ExprStmt(es) = stmt else {
+                continue;
+            };
+            let Some(ast::Expr::IfExpr(it)) = es.expr() else {
+                continue;
+            };
+            if !self.include_guards || it.else_branch().is_some() {
+                continue;
+            }
+            let Some(cond) = it.condition() else { continue };
+            let has_let = and_chain(cond.clone())
+                .iter()
+                .any(|p| matches!(p, ast::Expr::LetExpr(_)));
+            if !has_let && it.then_branch().is_some_and(|b| block_diverges(&b)) {
+                self.current_label.push_guard(negate_condition(&cond));
+            }
+        }
+        if let Some(tail) = list.tail_expr() {
+            self.extract(tail.syntax());
         }
         self.current_label = saved;
     }
@@ -546,25 +718,36 @@ impl<'a> TransitionExtractor<'a> {
             self.extract(cond.syntax());
         }
 
-        // Structural distinction: `if let Pat = expr` (a `LetExpr`) is
-        // treated as an event-match, analogous to a `match` arm pattern. Any
-        // other condition is a guard.
-        let is_let_expr = matches!(cond.as_ref(), Some(ast::Expr::LetExpr(_)));
-        let cond_str = cond
-            .as_ref()
-            .map(|c| normalize_source(c.syntax().text().to_string()))
-            .unwrap_or_default();
+        // A `let` (`if let P = x`, or a let-chain `if let P = x && c`) is an
+        // event, like a match-arm pattern, kept regardless of
+        // `include_guards`. Any other condition is a guard.
+        let parts = cond.clone().map(and_chain).unwrap_or_default();
+        let (lets, guards): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .partition(|p| matches!(p, ast::Expr::LetExpr(_)));
 
         let saved = self.current_label.clone();
-
-        // `if let` patterns are events, kept regardless of `include_guards`
-        // just like match-arm patterns.
-        let is_guard = !is_let_expr && self.include_guards && !cond_str.is_empty();
-        if is_let_expr {
-            self.current_label.push_event(cond_str.clone());
-        } else if is_guard {
-            self.current_label.push_guard(cond_str.clone());
+        for part in &lets {
+            self.current_label.push_event(label_text(part.syntax()));
         }
+        if self.include_guards {
+            if lets.is_empty() {
+                // The whole condition, so it keeps its own `and`/`or`.
+                if let Some(cond) = &cond {
+                    self.current_label.push_guard(label_text(cond.syntax()));
+                }
+            } else {
+                for part in &guards {
+                    self.current_label.push_guard(label_text(part.syntax()));
+                }
+            }
+        }
+        // The else branch runs when the condition is false. That can be
+        // stated only for a plain condition; a `let` that didn't match adds
+        // nothing.
+        let negated = (lets.is_empty() && self.include_guards)
+            .then(|| cond.as_ref().map(negate_condition))
+            .flatten();
 
         if let Some(block) = it.then_branch() {
             visit(self, block.syntax());
@@ -572,10 +755,8 @@ impl<'a> TransitionExtractor<'a> {
         self.current_label = saved.clone();
 
         if let Some(else_branch) = it.else_branch() {
-            // The else branch runs when the condition is false. An `if let`
-            // that didn't match adds nothing.
-            if let (true, Some(cond)) = (is_guard, cond.as_ref()) {
-                self.current_label.push_guard(negate_condition(cond));
+            if let Some(negated) = negated {
+                self.current_label.push_guard(negated);
             }
             match else_branch {
                 ast::ElseBranch::Block(b) => visit(self, b.syntax()),
@@ -616,64 +797,119 @@ impl<'a> TransitionExtractor<'a> {
                         target,
                         label: self.current_label.clone(),
                     });
+                    return;
+                }
+                let local = match &expr {
+                    ast::Expr::PathExpr(p) => p
+                        .path()
+                        .filter(|p| p.qualifier().is_none())
+                        .and_then(|p| p.segment())
+                        .and_then(|s| s.name_ref())
+                        .map(|n| n.text().to_string())
+                        .filter(|n| n.starts_with(|c: char| c.is_lowercase() || c == '_')),
+                    _ => None,
+                };
+                match local.map(|name| (binding_value(&name, node), name)) {
+                    Some((Ok(value), _)) => self.emit_targets(value.syntax()),
+                    Some((Err(why), name)) => self.warn(format!(
+                        "can't tell which state `Transition::To({})` goes to: `{}` {}; edge omitted",
+                        name, name, why
+                    )),
+                    None => {
+                        if self.owns(node) {
+                            self.warn(format!(
+                                "can't tell which state `Transition::To({})` goes to; edge omitted",
+                                normalize_source(node.text().to_string())
+                            ))
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// Follow a free-function call into its body, emitting any transitions it
-    /// would produce. The follow is *sound* only under three conditions:
+    fn warn(&mut self, message: String) {
+        let message = match self.following.last() {
+            Some((helper, _)) => format!("in helper `{}`: {}", helper, message),
+            None => message,
+        };
+        if !self.warnings.contains(&message) {
+            self.warnings.push(message);
+        }
+    }
+
+    /// Whether a `Transition::To` argument that isn't a plain local could be
+    /// one of this FSM's states: inside a helper, paths naming another type's
+    /// states belong to another FSM and are skipped silently.
+    fn owns(&self, node: &SyntaxNode) -> bool {
+        self.following.is_empty() || self.path_owner_ok(node).unwrap_or(true)
+    }
+
+    /// For a variant path inside a helper, whether it names this FSM's
+    /// states (`Fsm::X`, or `Self::X` in `impl Fsm`). `None` when `node`
+    /// isn't a path, or has no qualifier to judge by.
+    fn path_owner_ok(&self, node: &SyntaxNode) -> Option<bool> {
+        let path = match ast::Expr::cast(node.clone())? {
+            ast::Expr::PathExpr(p) => p.path()?,
+            ast::Expr::CallExpr(c) => match c.expr()? {
+                ast::Expr::PathExpr(p) => p.path()?,
+                _ => return None,
+            },
+            ast::Expr::RecordExpr(r) => r.path()?,
+            _ => return None,
+        };
+        let owner = path.qualifier()?.segment()?.name_ref()?.text().to_string();
+        let impl_type = self.following.last().and_then(|(_, t)| t.as_deref());
+        Some(owner == self.fsm_name || (owner == "Self" && impl_type == Some(&self.fsm_name)))
+    }
+
+    /// Follow a free-function call into its body and walk it like a
+    /// `process` block, so the helper's own conditions become guards. The
+    /// follow is *sound* only when:
     ///
     /// 1. The function name resolves to **exactly one** definition in the
-    ///    registry. Same-name collisions across modules return without
-    ///    emitting anything — guessing produces phantom edges.
+    ///    registry. A name defined several times is skipped, with a warning
+    ///    if any of them returns `Transition`; guessing gives phantom edges.
     /// 2. The function's declared return type is `Transition<...>`. Helpers
     ///    that don't return Transition can't drive a state change.
-    /// 3. The recorded `Transition::To(...)` target's path prefix matches
-    ///    the FSM we're currently extracting for (or is `Self::...`).
-    ///    Targets that mention a different FSM are skipped.
+    /// 3. Each `Transition::To(...)` target names this FSM (`Fsm::X`, or
+    ///    `Self::X` in `impl Fsm`); others belong to another FSM.
     ///
     /// Every call site is followed, so a helper called from two match arms
-    /// yields an edge per arm. The registry holds precomputed targets and
-    /// this never recurses, so no visited set is needed.
+    /// yields an edge per arm. A helper already being followed (recursion)
+    /// is not entered again.
     fn follow_function(&mut self, func_name: &str) {
-        let Some(info) = self.function_registry.lookup_unambiguous(func_name) else {
+        let info = match self.function_registry.lookup(func_name) {
+            [] => return,
+            [single] => single,
+            several => {
+                if several.iter().any(|f| f.returns_transition) {
+                    self.warn(format!(
+                        "helper `{}` is defined {} times, so its transitions are omitted",
+                        func_name,
+                        several.len()
+                    ));
+                }
+                return;
+            }
+        };
+        if !info.returns_transition || self.following.iter().any(|(f, _)| f == func_name) {
+            return;
+        }
+        let Some(body) = info.body.clone() else {
             return;
         };
-        if !info.returns_transition {
-            return;
+
+        let saved = self.current_label.clone();
+        if self.current_label.is_empty() {
+            self.current_label
+                .push_event(format!("(via {})", func_name));
         }
-
-        for target in &info.transition_targets {
-            let belongs_to_this_fsm =
-                target.starts_with("Self::") || target.starts_with(&format!("{}::", self.fsm_name));
-            if !belongs_to_this_fsm {
-                continue;
-            }
-
-            let state_name = target
-                .split("::")
-                .last()
-                .unwrap_or(target.as_str())
-                .to_string();
-            if state_name == self.fsm_name || state_name == "Self" || state_name.is_empty() {
-                continue;
-            }
-
-            let label = if self.current_label.is_empty() {
-                TransitionLabel {
-                    events: vec![format!("(via {})", func_name)],
-                    guards: Vec::new(),
-                }
-            } else {
-                self.current_label.clone()
-            };
-            self.transitions.push(TransitionInfo {
-                source: self.source_state.clone(),
-                target: state_name,
-                label,
-            });
-        }
+        self.following
+            .push((func_name.to_string(), info.impl_type.clone()));
+        self.extract(body.syntax());
+        self.following.pop();
+        self.current_label = saved;
     }
 
     /// Pull a state name out of the argument expression in
@@ -712,10 +948,12 @@ impl<'a> TransitionExtractor<'a> {
         }
 
         if last == self.fsm_name || last == "Self" {
-            None
-        } else {
-            Some(last)
+            return None;
         }
+        if !self.following.is_empty() && self.path_owner_ok(node) == Some(false) {
+            return None;
+        }
+        Some(last)
     }
 }
 
@@ -723,6 +961,10 @@ pub struct SubFsmExtractor {
     pub fsm_name: String,
     pub discovered: HashSet<String>,
     pub context_fields: HashSet<String>,
+    /// Name of the hook's context parameter (`ctx` in `|ctx, evt|`). Only
+    /// fields read on it are context fields; `evt.child` is not. `None`
+    /// accepts any receiver.
+    pub ctx_param: Option<String>,
 }
 
 impl SubFsmExtractor {
@@ -731,6 +973,7 @@ impl SubFsmExtractor {
             fsm_name,
             discovered: HashSet::new(),
             context_fields: HashSet::new(),
+            ctx_param: None,
         }
     }
 
@@ -791,7 +1034,14 @@ impl SubFsmExtractor {
                                     Some(ast::BinaryOp::Assignment { op: None })
                                 ) && bin.lhs().is_some_and(|lhs| lhs.syntax() == it.syntax())
                             });
-                        if let (false, Some(name)) = (is_assigned, it.name_ref()) {
+                        let on_ctx = match (&self.ctx_param, it.expr()) {
+                            (None, _) => true,
+                            (Some(param), Some(ast::Expr::PathExpr(receiver))) => {
+                                receiver.syntax().text().to_string() == *param
+                            }
+                            _ => false,
+                        };
+                        if let (false, true, Some(name)) = (is_assigned, on_ctx, it.name_ref()) {
                             self.context_fields.insert(name.text().to_string());
                         }
                     },
@@ -1111,7 +1361,7 @@ pub fn generate_mermaid_simple(
             include_guards,
             function_registry,
         );
-        let parse = SourceFile::parse(&state.process_block, Edition::Edition2021);
+        let parse = parse_hook(&state.process_block);
         extractor.extract(parse.tree().syntax());
 
         for trans in extractor.transitions {
@@ -1156,15 +1406,27 @@ where
 {
     let mut extractor = SubFsmExtractor::new(fsm_name.to_string());
 
-    if let Some(entry) = &state.entry_block {
-        let parse = SourceFile::parse(entry, Edition::Edition2021);
-        extractor.extract(parse.tree().syntax());
-    }
-    let parse = SourceFile::parse(&state.process_block, Edition::Edition2021);
-    extractor.extract(parse.tree().syntax());
-    if let Some(exit) = &state.exit_block {
-        let parse = SourceFile::parse(exit, Edition::Edition2021);
-        extractor.extract(parse.tree().syntax());
+    let hooks = [
+        state.entry_block.as_deref(),
+        Some(state.process_block.as_str()),
+        state.exit_block.as_deref(),
+    ];
+    for hook in hooks.into_iter().flatten() {
+        // Parsed as a closure expression, so its parameters are available.
+        let parse = SourceFile::parse(
+            &format!("fn _f() {{ let _ = {hook}; }}"),
+            Edition::Edition2021,
+        );
+        let root = parse.tree().syntax().clone();
+        extractor.ctx_param = root
+            .descendants()
+            .find_map(ast::ClosureExpr::cast)
+            .and_then(|c| c.param_list()?.params().next()?.pat())
+            .and_then(|p| match p {
+                ast::Pat::IdentPat(ident) => ident.name().map(|n| n.text().to_string()),
+                _ => None,
+            });
+        extractor.extract(&root);
     }
     let mut found = BTreeSet::new();
 
@@ -1328,7 +1590,7 @@ where
             include_guards,
             function_registry,
         );
-        let parse = SourceFile::parse(&state.process_block, Edition::Edition2021);
+        let parse = parse_hook(&state.process_block);
         trans_extractor.extract(parse.tree().syntax());
 
         for trans in trans_extractor.transitions {
@@ -1401,9 +1663,6 @@ mod tests {
 
         let input = "ctx.tick_count>=3".to_string();
         assert_eq!(normalize_source(input), "ctx.tick_count >= 3");
-
-        let input = "a && b || c".to_string();
-        assert_eq!(normalize_source(input), "a and b or c");
 
         let input = "MyEvent :: Variant { field_a , field_b , field_c , }".to_string();
         assert_eq!(
@@ -1630,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn analyze_function_records_transition_targets() {
+    fn analyze_function_records_return_type_and_body() {
         let src = r#"
             fn handle(ctx: &mut Ctx) -> Transition<MyFsm> {
                 if ctx.flag {
@@ -1644,12 +1903,7 @@ mod tests {
         let (name, info) = analyze_function(&f).expect("function should analyze");
         assert_eq!(name, "handle");
         assert!(info.returns_transition);
-        assert_eq!(
-            info.transition_targets,
-            ["Self::Ready".to_string(), "MyFsm::Idle".to_string()]
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-        );
+        assert!(info.body.is_some());
     }
 
     /// Parse a `let x: Ty = …;` and return the `Ty` AST node — handy for
@@ -1727,20 +1981,6 @@ mod tests {
     }
 
     #[test]
-    fn analyze_function_records_full_target_path() {
-        // The follow site checks the prefix (Self::… vs OtherFsm::…), so the
-        // recorded target must keep that prefix — not just the last segment.
-        let src = r#"
-            fn handle(ctx: &Ctx) -> Transition<MyFsm> {
-                Transition::To(MyFsm::Running { speed: 0 })
-            }
-        "#;
-        let f = parse_first_fn(src);
-        let (_, info) = analyze_function(&f).expect("should analyze");
-        assert!(info.transition_targets.contains("MyFsm::Running"));
-    }
-
-    #[test]
     fn analyze_function_skips_helpers_not_returning_transition() {
         let src = r#"
             fn helper(ctx: &mut Ctx) -> u32 {
@@ -1753,8 +1993,6 @@ mod tests {
         // Body still mentions Transition::To, but returns_transition gates
         // whether the follow-site will use it at all.
         assert!(!info.returns_transition);
-        // We still record the targets — the gate is on the consumer side, not here.
-        assert!(info.transition_targets.contains("Self::Ready"));
     }
 
     #[test]
@@ -1764,14 +2002,14 @@ mod tests {
             "shared_name".to_string(),
             FunctionInfo {
                 returns_transition: true,
-                transition_targets: ["Self::A".to_string()].into_iter().collect(),
+                ..FunctionInfo::default()
             },
         );
         reg.record(
             "shared_name".to_string(),
             FunctionInfo {
                 returns_transition: true,
-                transition_targets: ["Self::B".to_string()].into_iter().collect(),
+                ..FunctionInfo::default()
             },
         );
         // Two definitions with the same short name — the registry refuses to
@@ -1787,12 +2025,11 @@ mod tests {
             "unique".to_string(),
             FunctionInfo {
                 returns_transition: true,
-                transition_targets: ["Self::A".to_string()].into_iter().collect(),
+                ..FunctionInfo::default()
             },
         );
         let info = reg.lookup_unambiguous("unique").expect("should resolve");
         assert!(info.returns_transition);
-        assert!(info.transition_targets.contains("Self::A"));
     }
 
     #[test]
@@ -2484,5 +2721,263 @@ mod tests {
         assert!(!has_top_level_or("!(a or b)"));
         assert!(!has_top_level_or("f(a or b)"));
         assert!(!has_top_level_or("ctx.order"));
+    }
+
+    /// Registry holding every `fn` in `src`.
+    fn registry_for(src: &str) -> FunctionRegistry {
+        let mut registry = FunctionRegistry::new();
+        for func in SourceFile::parse(src, Edition::Edition2021)
+            .tree()
+            .syntax()
+            .descendants()
+            .filter_map(ast::Fn::cast)
+        {
+            let (name, info) = analyze_function(&func).expect("fn has a name");
+            registry.record(name, info);
+        }
+        registry
+    }
+
+    #[test]
+    fn self_targets_count_only_from_the_fsms_own_impl() {
+        let registry = registry_for(
+            r#"
+            impl Other { fn check(c: &C) -> Transition<Self> { Transition::To(Self::Gone) } }
+            impl Parent { fn own(c: &C) -> Transition<Self> { Transition::To(Self::Run) } }
+            "#,
+        );
+        let out = simple_diagram(
+            r#"state_machine! { Name: Parent, States: {
+                Idle => { process: |ctx, evt| {
+                    let _ = Other::check(ctx);
+                    Parent::own(ctx)
+                } },
+                Run => { process: |_c, _e| { Transition::None } },
+                Gone => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &registry,
+        );
+        assert!(out.contains("S0 --> S1 : (via own)\n"), "{out}");
+        assert!(!out.contains("S0 --> S2"), "phantom edge to Gone:\n{out}");
+    }
+
+    #[test]
+    fn let_chain_splits_into_event_and_guard() {
+        let src = r#"state_machine! { Name: F, States: {
+            Idle => { process: |ctx, evt| {
+                if let Some(x) = foo() && ctx.ok { Transition::To(F::Gone) } else { Transition::To(F::Run) }
+            } },
+            Run => { process: |_c, _e| { Transition::None } },
+            Gone => { process: |_c, _e| { Transition::None } },
+        } }"#;
+        let out = simple_diagram(src, &FunctionRegistry::new());
+        assert!(
+            out.contains("S0 --> S2 : let Some(x) = foo()<br>[ if ctx.ok ]\n"),
+            "{out}"
+        );
+        // A failed `let` can't be stated as a guard.
+        assert!(out.contains("S0 --> S1 : *\n"), "{out}");
+
+        let fsm = parse_for_test(src).expect("macro should parse");
+        let out = generate_mermaid_simple(&fsm, false, &FunctionRegistry::new())
+            .expect("diagram should build");
+        assert!(out.contains("S0 --> S2 : let Some(x) = foo()\n"), "{out}");
+    }
+
+    #[test]
+    fn only_fields_of_the_ctx_parameter_count() {
+        let fields: &[(&str, &str)] = &[("child", "Option<ChildFsm>")];
+        let refs = referenced_with(
+            r#"state_machine! { Name: Top, Context: Ctx, States: {
+                A => { process: |c, evt| { let _ = evt.child; Transition::None } },
+            } }"#,
+            &[("Ctx", fields)],
+            &[],
+        );
+        assert!(!refs.contains("ChildFsm"), "{refs:?}");
+
+        let refs = referenced_with(
+            r#"state_machine! { Name: Top, Context: Ctx, States: {
+                A => { process: |c, evt| { c.child.as_mut(); Transition::None } },
+            } }"#,
+            &[("Ctx", fields)],
+            &[],
+        );
+        assert!(refs.contains("ChildFsm"), "{refs:?}");
+    }
+
+    #[test]
+    fn turbofish_helper_call_is_followed() {
+        let registry =
+            registry_for("fn decide<T>(c: &C) -> Transition<F> { Transition::To(F::Run) }");
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| { decide::<Cfg>(ctx) } },
+                Run => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &registry,
+        );
+        assert!(out.contains("S0 --> S1 : (via decide)\n"), "{out}");
+    }
+
+    #[test]
+    fn label_text_keeps_closure_pipes() {
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                Idle => { process: |ctx, evt| {
+                    if ctx.items.iter().any(|x| *x > 0) || ctx.force {
+                        return Transition::To(F::Run);
+                    }
+                    Transition::None
+                } },
+                Run => { process: |_c, _e| { Transition::None } },
+            } }"#,
+            &FunctionRegistry::new(),
+        );
+        assert!(
+            out.contains("[ if ctx.items.iter().any(|x| *x #62; 0) or ctx.force ]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn early_return_adds_negated_guard_to_the_rest_of_the_block() {
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                A => { process: |ctx, evt| {
+                    if !ctx.ready { return Transition::None; }
+                    if ctx.broken { panic!("broken"); }
+                    if let Some(x) = ctx.opt { return Transition::None; }
+                    if ctx.skip { log(); }
+                    Transition::To(F::B)
+                } }
+                B => { process: |_c, _e| { Transition::None } }
+            } }"#,
+            &FunctionRegistry::new(),
+        );
+        // `if let` and a branch that doesn't exit add nothing.
+        assert!(
+            out.contains("S0 --> S1 : [ if ctx.ready and !ctx.broken ]\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn local_variable_targets_resolve_through_lets() {
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                A => { process: |ctx, evt| {
+                    let next = if ctx.n > 3 { F::B } else { F::C };
+                    let same = next;
+                    Transition::To(same)
+                } }
+                B => { process: |_c, _e| { Transition::None } }
+                C => { process: |_c, _e| { Transition::None } }
+            } }"#,
+            &FunctionRegistry::new(),
+        );
+        assert!(out.contains("S0 --> S1 : [ if ctx.n #62; 3 ]\n"), "{out}");
+        assert!(
+            out.contains("S0 --> S2 : [ if !(ctx.n #62; 3) ]\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn helper_guards_appear_on_its_edges() {
+        let registry = registry_for(
+            r#"fn decide(c: &C) -> Transition<F> {
+                if c.ok { Transition::To(F::B) } else { Transition::None }
+            }"#,
+        );
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                A => { process: |ctx, evt| { match evt { Ev::Go => decide(ctx), _ => Transition::None } } }
+                B => { process: |_c, _e| { decide(_c) } }
+            } }"#,
+            &registry,
+        );
+        assert!(
+            out.contains("S0 --> S1 : Ev#58;#58;Go<br>[ if c.ok ]\n"),
+            "{out}"
+        );
+        // No event at the call site: the helper's name stands in for it.
+        assert!(
+            out.contains("S1 --> S1 : (via decide)<br>[ if c.ok ]\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn recursive_helper_terminates() {
+        let registry = registry_for(
+            r#"fn again(c: &C) -> Transition<F> {
+                if c.more { again(c) } else { Transition::To(F::B) }
+            }"#,
+        );
+        let out = simple_diagram(
+            r#"state_machine! { Name: F, States: {
+                A => { process: |ctx, evt| { again(ctx) } }
+                B => { process: |_c, _e| { Transition::None } }
+            } }"#,
+            &registry,
+        );
+        assert!(
+            out.contains("S0 --> S1 : (via again)<br>[ if !c.more ]\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn omitted_edges_are_reported() {
+        let registry = registry_for(
+            r#"
+            mod a { fn twice() -> Transition<F> { Transition::To(F::B) } }
+            mod b { fn twice() -> Transition<F> { Transition::To(F::A) } }
+            fn pick(c: &C) -> Option<F> { None }
+            "#,
+        );
+        let fsm = parse_for_test(
+            r#"state_machine! { Name: F, States: {
+                A => { process: |ctx, evt| {
+                    if let Some(s) = pick(ctx) { return Transition::To(s); }
+                    let mut m = F::A;
+                    if ctx.x { return Transition::To(m); }
+                    if ctx.y { return twice(); }
+                    if ctx.z { return Transition::To(F::Missing); }
+                    match evt { Ev::Go(t) => Transition::To(t), _ => Transition::To(ctx.next()) }
+                } }
+                B => { process: |_c, _e| { Transition::None } }
+            } }"#,
+        )
+        .expect("macro should parse");
+        let warnings = transition_warnings(&fsm, &registry);
+        let expected = [
+            "state `A`: can't tell which state `Transition::To(s)` goes to: `s` is bound by a pattern; edge omitted",
+            "state `A`: can't tell which state `Transition::To(m)` goes to: `m` is mutable; edge omitted",
+            "state `A`: helper `twice` is defined 2 times, so its transitions are omitted",
+            "state `A`: can't tell which state `Transition::To(t)` goes to: `t` is a parameter or pattern binding; edge omitted",
+            "state `A`: can't tell which state `Transition::To(ctx.next())` goes to; edge omitted",
+            "state `A`: `Missing` is not a state of `F`; edge omitted",
+        ];
+        assert_eq!(warnings, expected);
+    }
+
+    #[test]
+    fn repo_style_fsms_have_no_warnings() {
+        let fsm = parse_for_test(
+            r#"state_machine! { Name: F, States: {
+                A => { process: |ctx, evt| {
+                    match evt {
+                        Ev::Go => Transition::To(F::B { n: 1 }),
+                        Ev::Stop => Transition::To(Self::A),
+                        _ => Transition::None,
+                    }
+                } }
+                B { n: u32 } => { process: |_c, _e| { Transition::To(F::A) } }
+            } }"#,
+        )
+        .expect("macro should parse");
+        assert!(transition_warnings(&fsm, &FunctionRegistry::new()).is_empty());
     }
 }

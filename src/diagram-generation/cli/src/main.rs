@@ -11,7 +11,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use typed_fsm_diagram_core::{
     analyze_function, canonical_type_text, collect_referenced_fsms, generate_mermaid_hierarchical,
-    generate_mermaid_simple, parse_macro_body, FsmDefinition, FunctionRegistry,
+    generate_mermaid_simple, parse_macro_body, transition_warnings, FsmDefinition,
+    FunctionRegistry,
 };
 use walkdir::WalkDir;
 
@@ -582,6 +583,11 @@ fn main() -> anyhow::Result<()> {
                 indices.len(),
                 files.join(", "),
             );
+        }
+    }
+    for (fsm, file) in finder.found_fsms.iter().zip(&finder.fsm_sources) {
+        for w in transition_warnings(fsm, &finder.found_functions) {
+            eprintln!("warning: {}: FSM `{}`, {}", file.display(), fsm.name, w);
         }
     }
     let fsm_map: HashMap<String, &FsmDefinition> = definitions_by_name

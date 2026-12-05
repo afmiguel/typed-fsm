@@ -30,6 +30,16 @@ share a name, `fsm-gen` prints a warning, draws each one separately in a
 directory named after its source file (for example `Session-guards/`), and
 never nests them inside other FSMs.
 
+`fsm-gen` reads the code without compiling it, so it finds a transition's
+target only when the code names it: `Transition::To(F::Idle)`, a local set by
+`let next = if … { F::A } else { F::B };`, or a free function or
+`Self::`/`F::` function that returns `Transition`. Conditions on the way
+become guards, including early exits such as `if !ok { return
+Transition::None; }`. When a target can't be worked out (a value returned by
+a function, a `mut` variable, a method call, a helper name defined more than
+once), the edge is left out and `fsm-gen` prints a warning naming the state
+and the expression.
+
 `fsm-gen` records what it generates in a `.fsm-gen-manifest` file in the
 output directory. Each run first removes the files and directories listed
 there, and nothing else: not files it didn't create, and nothing behind a
