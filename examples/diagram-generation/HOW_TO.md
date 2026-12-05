@@ -22,7 +22,7 @@ fsm-gen
 
 Inside a checkout of this repository you can run it without installing:
 ```bash
-cargo run -p fsm-gen -- --scan examples/
+cargo run -p fsm-gen -- examples/
 ```
 
 Each root FSM gets its own directory under the output directory. If two FSMs
@@ -40,10 +40,11 @@ a function, a `mut` variable, a method call, a helper name defined more than
 once), the edge is left out and `fsm-gen` prints a warning naming the state
 and the expression.
 
-`fsm-gen` records what it generates in a `.fsm-gen-manifest` file in the
-output directory. Each run first removes the files and directories listed
-there, and nothing else: not files it didn't create, and nothing behind a
-symlink. So it is safe to point it at a directory that holds other files.
+Give the diagrams a directory of their own. `fsm-gen` records what it
+generates in a `.fsm-gen-manifest` file there, and each run first removes the
+diagrams and directories that file lists. If you commit the diagrams, commit
+`.fsm-gen-manifest` with them, so a fresh clone still knows which diagrams to
+replace.
 
 An output directory belongs to one scan path. Running a different scan into
 it is an error, so two scans never delete each other's diagrams; give each
@@ -65,9 +66,10 @@ Building the whole workspace (`cargo build --workspace`, `cargo test
 You can control the CLI's behavior globally by placing a `.typed-fsm.toml` file in your project root.
 
 ```toml
+scan_path = "src"            # File or directory to scan for FSMs (default: "src")
+output_dir = "docs/diagrams" # Where to write diagrams (default: "target/docs/diagrams")
+
 [mermaid]
-scan_dir = "src"       # Where to scan for FSMs (directory or single file)
-output_dir = "docs/diagrams"
 mode = "Hierarchical" # Options: "Simple" (single level) | "Hierarchical" (nested states)
 breakdown = "Both"    # Options: "None" | "Flat" | "Nested" | "Both"
 include_guards = true # Whether to show guards (default: true)
@@ -81,9 +83,9 @@ For example, to hide guards:
 fsm-gen --include-guards=false
 ```
 
-To override the directory to scan to `examples/`:
+To scan `examples/` instead:
 ```bash
-fsm-gen --scan examples/
+fsm-gen examples/
 ```
 
 > **Note**: You do NOT need to add any features or extra dependencies to your project to use `fsm-gen`. It uses static analysis to generate diagrams without compiling your code.

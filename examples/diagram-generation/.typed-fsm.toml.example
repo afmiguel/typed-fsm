@@ -1,11 +1,12 @@
 # typed-fsm Global Configuration
 
-[mermaid]
-# Where to scan for FSMs (directory or single file)
-scan_dir = "examples"
+# File or directory to scan for FSMs
+scan_path = "examples"
 
-# Where the CLI tool should output generated diagrams
+# Directory for the generated diagrams
 output_dir = "target/docs/diagrams"
+
+[mermaid]
 
 # Rendering mode: "Hierarchical" (nested states) or "Simple"
 mode = "Hierarchical"

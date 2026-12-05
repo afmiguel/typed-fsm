@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.95"
 
 [dependencies]
+relative-path = { version = "2", features = ["serde"] }
 ra_ap_syntax = "0.0.336"
 clap = { version = "4.4", features = ["derive"] }
 toml = "0.8"
