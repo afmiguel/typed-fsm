@@ -2,9 +2,11 @@
 name = "typed-fsm-diagram-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.89"
 
 [dependencies]
-ra_ap_syntax = "0.0.336"
-serde = { version = "1.0", features = ["derive"], optional = true }
 mermaid-builder = "0.2.0"
+# `span-locations`: labels are written with the source's spacing.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "3", features = ["full", "visit"] }

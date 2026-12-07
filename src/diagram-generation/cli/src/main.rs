@@ -1,19 +1,14 @@
 use anyhow::Context as _;
 use clap::Parser;
-use ra_ap_syntax::{
-    ast::{self, AstNode, HasName},
-    match_ast, Edition, SourceFile,
-};
 use relative_path::{Component, RelativePath, RelativePathBuf};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use typed_fsm_diagram_core::{
-    analyze_function, canonical_type_text, collect_referenced_fsms, generate_mermaid_hierarchical,
-    generate_mermaid_simple, parse_macro_body, transition_warnings, FsmDefinition,
-    FunctionRegistry,
+    generate_mermaid_hierarchical, generate_mermaid_simple, transition_warnings, Fsm, Hierarchy,
+    ParseError, Workspace,
 };
 use walkdir::WalkDir;
 
@@ -56,204 +51,83 @@ struct Args {
 // Unknown keys are an error, so a misspelling such as `include-guards`
 // (the CLI flag's spelling) isn't silently ignored.
 #[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct Config {
-    #[serde(default = "default_scan_path")]
     scan_path: PathBuf,
-    #[serde(default = "default_output_dir")]
     output_dir: PathBuf,
-    #[serde(default)]
     mermaid: MermaidConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            scan_path: default_scan_path(),
-            output_dir: default_output_dir(),
+            scan_path: PathBuf::from("src"),
+            output_dir: PathBuf::from("target/docs/diagrams"),
             mermaid: MermaidConfig::default(),
         }
     }
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum DiagramMode {
     Simple,
+    #[default]
     Hierarchical,
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BreakdownMode {
     None,
+    #[default]
     Flat,
     Nested,
     Both,
 }
 
 #[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct MermaidConfig {
-    #[serde(default = "default_mode")]
     mode: DiagramMode,
-    #[serde(default = "default_breakdown")]
     breakdown: BreakdownMode,
-    #[serde(default = "default_include_guards")]
     include_guards: bool,
 }
 
 impl Default for MermaidConfig {
     fn default() -> Self {
         Self {
-            mode: default_mode(),
-            breakdown: default_breakdown(),
-            include_guards: default_include_guards(),
+            mode: DiagramMode::default(),
+            breakdown: BreakdownMode::default(),
+            include_guards: true,
         }
     }
 }
 
-fn default_scan_path() -> PathBuf {
-    PathBuf::from("src")
-}
-fn default_output_dir() -> PathBuf {
-    PathBuf::from("target/docs/diagrams")
-}
-fn default_mode() -> DiagramMode {
-    DiagramMode::Hierarchical
-}
-fn default_breakdown() -> BreakdownMode {
-    BreakdownMode::Flat
-}
-fn default_include_guards() -> bool {
-    true
-}
-
-struct WorkspaceFinder {
-    found_fsms: Vec<FsmDefinition>,
-    /// Source file of each entry in `found_fsms`, at the same index.
-    fsm_sources: Vec<PathBuf>,
-    found_structs: HashMap<String, HashMap<String, String>>,
-    found_functions: FunctionRegistry,
-    found_aliases: HashMap<String, String>,
-    /// Struct and alias names defined more than once. They are looked up by
-    /// bare name, so a duplicate can't be resolved and is dropped instead of
-    /// letting the last file scanned win.
-    ambiguous_structs: BTreeSet<String>,
-    ambiguous_aliases: BTreeSet<String>,
-}
-
-impl WorkspaceFinder {
-    fn scan_node(&mut self, node: ra_ap_syntax::SyntaxNode, source_path: &Path) {
-        for child in node.descendants() {
-            match_ast! {
-                match child {
-                    ast::MacroCall(it) => {
-                        // Match the last segment, so `typed_fsm::state_machine!` counts.
-                        let is_state_machine = it
-                            .path()
-                            .and_then(|p| p.segment())
-                            .and_then(|s| s.name_ref())
-                            .is_some_and(|n| n.text() == "state_machine");
-                        if is_state_machine {
-                            if let Some(token_tree) = it.token_tree() {
-                                match parse_macro_body(token_tree) {
-                                    Ok(fsm) => {
-                                        self.found_fsms.push(fsm);
-                                        self.fsm_sources.push(source_path.to_path_buf());
-                                    }
-                                    Err(e) => eprintln!(
-                                        "warning: failed to parse state_machine! macro in {}: {}",
-                                        source_path.display(),
-                                        e,
-                                    ),
-                                }
-                            }
-                        }
-                    },
-                    ast::Struct(it) => {
-                        if let Some(name) = it.name() {
-                            let struct_name = name.text().to_string();
-                            let mut fields = HashMap::new();
-                            if let Some(field_list) = it.field_list() {
-                                match field_list {
-                                    ast::FieldList::RecordFieldList(list) => {
-                                        for field in list.fields() {
-                                            if let (Some(f_name), Some(f_type)) =
-                                                (field.name(), field.ty())
-                                            {
-                                                fields.insert(
-                                                    f_name.text().to_string(),
-                                                    canonical_type_text(&f_type),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    ast::FieldList::TupleFieldList(list) => {
-                                        for (i, field) in list.fields().enumerate() {
-                                            if let Some(f_type) = field.ty() {
-                                                fields.insert(
-                                                    i.to_string(),
-                                                    canonical_type_text(&f_type),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if self.found_structs.insert(struct_name.clone(), fields).is_some() {
-                                self.ambiguous_structs.insert(struct_name);
-                            }
-                        }
-                    },
-                    // Associated types (`type Output = …;` in an `impl` or
-                    // trait) aren't aliases.
-                    ast::TypeAlias(it) => {
-                        let associated = it.syntax().parent().and_then(ast::AssocItemList::cast).is_some();
-                        if let (false, Some(name), Some(ty)) = (associated, it.name(), it.ty()) {
-                            let alias = name.text().to_string();
-                            if self
-                                .found_aliases
-                                .insert(alias.clone(), canonical_type_text(&ty))
-                                .is_some()
-                            {
-                                self.ambiguous_aliases.insert(alias);
-                            }
-                        }
-                    },
-                    ast::Fn(it) => {
-                        if let Some((name, info)) = analyze_function(&it) {
-                            self.found_functions.record(name, info);
-                        }
-                    },
-                    _ => ()
-                }
-            }
+/// Scan the Rust file at `path` into `workspace`, adding the FSMs it
+/// defines to `fsms`.
+fn scan_file(path: &Path, workspace: &mut Workspace, fsms: &mut Vec<(Fsm, PathBuf)>) {
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(e) => return eprintln!("warning: skipping {}: {}", path.display(), e),
+    };
+    let found = match workspace.scan(&source) {
+        Ok(found) => found,
+        Err(e) => return eprintln!("warning: skipping {}: {e}", location(path, &e)),
+    };
+    for fsm in found {
+        match fsm {
+            Ok(fsm) => fsms.push((fsm, path.to_path_buf())),
+            Err(e) => eprintln!(
+                "warning: failed to parse state_machine! macro at {}: {e}",
+                location(path, &e)
+            ),
         }
     }
-
-    fn resolve_type(&self, type_name: &str) -> String {
-        let mut current = type_name.to_string();
-        let mut seen = HashSet::new();
-        while let Some(aliased) = self.found_aliases.get(&current) {
-            if seen.contains(aliased) {
-                break;
-            } // prevent infinite loops
-            seen.insert(aliased.clone());
-            current = aliased.clone();
-        }
-        current
-    }
 }
 
-/// Scan one file. A file that can't be read (missing permission, not UTF-8)
-/// is skipped with a warning rather than stopping the run.
-fn process_file(path: &Path, finder: &mut WorkspaceFinder) {
-    match fs::read_to_string(path) {
-        Ok(content) => {
-            let parse = SourceFile::parse(&content, Edition::Edition2021);
-            finder.scan_node(parse.tree().syntax().clone(), path);
-        }
-        Err(e) => eprintln!("warning: skipping {}: {}", path.display(), e),
-    }
+/// Where in the file at `path` `e` is, as `path:line:column`.
+fn location(path: &Path, e: &ParseError) -> String {
+    let at = e.span().start();
+    format!("{}:{}:{}", path.display(), at.line, at.column + 1)
 }
 
 /// The manifest file in the output directory: a [`Manifest`] as TOML.
@@ -338,7 +212,14 @@ impl Output {
         fs::create_dir_all(root)?;
         // Canonical, so `tests`, `./tests/` and its absolute path all name
         // the same scan.
-        let scan = relative_path(&fs::canonicalize(scan)?, &fs::canonicalize(root)?);
+        let (scan, root_dir) = (fs::canonicalize(scan)?, fs::canonicalize(root)?);
+        let scan = pathdiff::diff_paths(&scan, &root_dir).with_context(|| {
+            format!(
+                "{} can't be reached from {}",
+                scan.display(),
+                root_dir.display()
+            )
+        })?;
         let scan = portable(&scan)?;
         let manifest_path = root.join(MANIFEST);
         let mut lock = fs::OpenOptions::new()
@@ -485,25 +366,6 @@ impl Output {
     }
 }
 
-/// `target` relative to `base`, both canonical: `/r/src` from `/r/out` is
-/// `../src`.
-fn relative_path(target: &Path, base: &Path) -> PathBuf {
-    let target: Vec<_> = target.components().collect();
-    let base: Vec<_> = base.components().collect();
-    let common = target.iter().zip(&base).take_while(|(a, b)| a == b).count();
-    let mut rel = PathBuf::new();
-    for _ in common..base.len() {
-        rel.push("..");
-    }
-    for part in &target[common..] {
-        rel.push(part);
-    }
-    if rel.as_os_str().is_empty() {
-        rel.push(".");
-    }
-    rel
-}
-
 /// Whether `rel`, or any directory on the way to it from `root`, is a symlink.
 fn through_symlink(root: &Path, rel: &Path) -> bool {
     rel.ancestors()
@@ -549,146 +411,84 @@ fn main() -> anyhow::Result<()> {
         "Scanning {} for state_machine! macros and context structs...",
         src_path.display()
     );
-    let mut finder = WorkspaceFinder {
-        found_fsms: vec![],
-        fsm_sources: vec![],
-        found_structs: HashMap::new(),
-        found_functions: FunctionRegistry::new(),
-        found_aliases: HashMap::new(),
-        ambiguous_structs: BTreeSet::new(),
-        ambiguous_aliases: BTreeSet::new(),
-    };
-
+    let mut workspace = Workspace::default();
+    let mut found = Vec::new();
     if src_path.is_file() {
-        process_file(src_path, &mut finder);
+        scan_file(src_path, &mut workspace, &mut found);
     } else {
         // Sorted, so warnings and output don't depend on directory order.
         for entry in WalkDir::new(src_path).sort_by_file_name() {
             match entry {
                 Ok(entry) if entry.path().extension().is_some_and(|ext| ext == "rs") => {
-                    process_file(entry.path(), &mut finder)
+                    scan_file(entry.path(), &mut workspace, &mut found)
                 }
                 Ok(_) => {}
                 Err(e) => eprintln!("warning: skipping part of {}: {}", src_path.display(), e),
             }
         }
     }
-
-    for name in &finder.ambiguous_structs {
-        eprintln!(
-            "warning: struct `{}` is defined more than once; its fields are ignored",
-            name
-        );
-        finder.found_structs.remove(name);
+    for w in workspace.warnings() {
+        eprintln!("warning: {}", w);
     }
-    for name in &finder.ambiguous_aliases {
-        eprintln!(
-            "warning: type alias `{}` is defined more than once; it is ignored",
-            name
-        );
-        finder.found_aliases.remove(name);
-    }
+    let (fsms, sources): (Vec<Fsm>, Vec<PathBuf>) = found.into_iter().unzip();
 
     // Remove what the previous run generated.
     let mut output = Output::new(Path::new(&output_dir), src_path, args.force)?;
 
-    if finder.found_fsms.is_empty() {
+    if fsms.is_empty() {
         println!("No state_machine! macros found in the specified source.");
         return output.finish();
     }
 
     println!(
         "Found {} FSM definitions, {} struct definitions, {} aliases, and {} functions.",
-        finder.found_fsms.len(),
-        finder.found_structs.len(),
-        finder.found_aliases.len(),
-        finder.found_functions.len()
+        fsms.len(),
+        workspace.structs.len(),
+        workspace.aliases.len(),
+        workspace.functions.len()
     );
 
-    // FSMs are referenced by bare name, so a name defined more than once
-    // can't be resolved. Those are never nested; each one is drawn as its
-    // own root diagram instead, in a directory named after its source file.
-    let mut definitions_by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, fsm) in finder.found_fsms.iter().enumerate() {
-        definitions_by_name.entry(&fsm.name).or_default().push(i);
+    let hierarchy = Hierarchy::new(&fsms, &workspace);
+    for (name, indices) in &hierarchy.duplicates {
+        let files: Vec<String> = indices
+            .iter()
+            .map(|&i| sources[i].display().to_string())
+            .collect();
+        eprintln!(
+            "warning: FSM name `{}` is defined {} times ({}); it is drawn separately for each and never nested",
+            name,
+            indices.len(),
+            files.join(", "),
+        );
     }
-    for (name, indices) in &definitions_by_name {
-        if indices.len() > 1 {
-            let files: Vec<String> = indices
-                .iter()
-                .map(|&i| finder.fsm_sources[i].display().to_string())
-                .collect();
-            eprintln!(
-                "warning: FSM name `{}` is defined {} times ({}); it is drawn separately for each and never nested",
-                name,
-                indices.len(),
-                files.join(", "),
-            );
-        }
-    }
-    for (fsm, file) in finder.found_fsms.iter().zip(&finder.fsm_sources) {
-        for w in transition_warnings(fsm, &finder.found_functions) {
+    for (fsm, file) in fsms.iter().zip(&sources) {
+        for w in transition_warnings(fsm, &workspace) {
             eprintln!("warning: {}: FSM `{}`, {}", file.display(), fsm.name, w);
         }
     }
-    let fsm_map: HashMap<String, &FsmDefinition> = definitions_by_name
-        .values()
-        .filter(|indices| indices.len() == 1)
-        .map(|indices| {
-            let fsm = &finder.found_fsms[indices[0]];
-            (fsm.name.clone(), fsm)
-        })
-        .collect();
-
-    let resolve = |t: &str| finder.resolve_type(t);
-
-    // Roots are the FSMs no other FSM nests.
-    let mut all_children = HashSet::new();
-    for fsm in &finder.found_fsms {
-        all_children.extend(
-            collect_referenced_fsms(fsm, &finder.found_structs, resolve)
-                .into_iter()
-                .filter(|child| child != &fsm.name && fsm_map.contains_key(child)),
-        );
-    }
-    let mut root_indices: Vec<usize> = (0..finder.found_fsms.len())
-        .filter(|&i| !all_children.contains(&finder.found_fsms[i].name))
-        .collect();
-
-    // FSMs that only nest each other in a cycle have no root above them.
-    // Promote one per cycle, alphabetically, so none is left out.
-    let mut covered = BTreeSet::new();
-    for &i in &root_indices {
-        let fsm = &finder.found_fsms[i];
-        covered.insert(fsm.name.clone());
-        collect_all_subfsms(fsm, &fsm_map, &finder.found_structs, &mut covered, resolve);
-    }
-    for (name, fsm) in fsm_map.iter().collect::<BTreeMap<_, _>>() {
-        if covered.insert(name.clone()) {
-            collect_all_subfsms(fsm, &fsm_map, &finder.found_structs, &mut covered, resolve);
-            root_indices.push(definitions_by_name[name.as_str()][0]);
-        }
-    }
-
     println!(
         "Identified {} root FSM(s) for organization.",
-        root_indices.len()
+        hierarchy.roots.len()
     );
 
     let mut used_dirs = HashSet::new();
-    for i in root_indices {
-        let fsm = &finder.found_fsms[i];
+    for &i in &hierarchy.roots {
+        let fsm = &fsms[i];
         let name = fsm.name.to_string();
         let mut dir_name = name.clone();
-        if definitions_by_name[name.as_str()].len() > 1 {
-            let source = &finder.fsm_sources[i];
+        if hierarchy.duplicates.contains_key(&name) {
+            let source = &sources[i];
             // Relative to the scanned directory; a scanned file strips to "".
             let relative = match source.strip_prefix(src_path) {
                 Ok(rel) if !rel.as_os_str().is_empty() => rel,
                 _ => Path::new(source.file_name().unwrap_or_default()),
             };
-            let stem = relative.with_extension("").display().to_string();
-            dir_name = format!("{}-{}", name, stem.replace(['/', '\\'], "-"));
+            let parts = relative.with_extension("");
+            let parts = parts.iter().map(|part| part.to_string_lossy());
+            dir_name = std::iter::once(name.clone().into())
+                .chain(parts)
+                .collect::<Vec<_>>()
+                .join("-");
         }
         let base = dir_name.clone();
         let mut n = 2;
@@ -699,17 +499,10 @@ fn main() -> anyhow::Result<()> {
         let fsm_output_dir = PathBuf::from(&dir_name);
 
         let content = match config.mermaid.mode {
-            DiagramMode::Simple => {
-                generate_mermaid_simple(fsm, include_guards, &finder.found_functions)?
+            DiagramMode::Simple => generate_mermaid_simple(fsm, include_guards, &workspace)?,
+            DiagramMode::Hierarchical => {
+                generate_mermaid_hierarchical(fsm, &hierarchy.unique, include_guards, &workspace)?
             }
-            DiagramMode::Hierarchical => generate_mermaid_hierarchical(
-                fsm,
-                &fsm_map,
-                &finder.found_structs,
-                include_guards,
-                &finder.found_functions,
-                resolve,
-            )?,
         };
 
         let path = output.write(
@@ -719,12 +512,10 @@ fn main() -> anyhow::Result<()> {
         println!("Generated root: {}", path.display());
 
         let breakdown_context = BreakdownContext {
-            all_fsms: &fsm_map,
-            struct_map: &finder.found_structs,
+            hierarchy: &hierarchy,
             fsm_output_dir: &fsm_output_dir,
             include_guards,
-            function_registry: &finder.found_functions,
-            resolve_type: resolve,
+            workspace: &workspace,
         };
 
         let out = &mut output;
@@ -746,40 +537,21 @@ fn main() -> anyhow::Result<()> {
     output.finish()
 }
 
-struct BreakdownContext<'a, F>
-where
-    F: Fn(&str) -> String + Copy,
-{
-    all_fsms: &'a HashMap<String, &'a FsmDefinition>,
-    struct_map: &'a HashMap<String, HashMap<String, String>>,
+struct BreakdownContext<'a> {
+    hierarchy: &'a Hierarchy<'a>,
     fsm_output_dir: &'a Path,
     include_guards: bool,
-    function_registry: &'a FunctionRegistry,
-    resolve_type: F,
+    workspace: &'a Workspace,
 }
 
-fn save_breakdown<F>(
-    fsm: &FsmDefinition,
-    context: &BreakdownContext<'_, F>,
+fn save_breakdown(
+    fsm: &Fsm,
+    context: &BreakdownContext<'_>,
     output: &mut Output,
     sub_dir: &str,
     nested: bool,
-) -> anyhow::Result<()>
-where
-    F: Fn(&str) -> String + Copy,
-{
-    let mut discovered = BTreeSet::new();
-    collect_all_subfsms(
-        fsm,
-        context.all_fsms,
-        context.struct_map,
-        &mut discovered,
-        context.resolve_type,
-    );
-
-    // In a cycle the root can be reached from its own sub-FSMs.
-    discovered.remove(&fsm.name);
-
+) -> anyhow::Result<()> {
+    let discovered = context.hierarchy.sub_fsms(fsm);
     if discovered.is_empty() {
         return Ok(());
     }
@@ -787,18 +559,16 @@ where
     let target_dir = context.fsm_output_dir.join(sub_dir);
 
     for sub_name in discovered {
-        if let Some(sub_fsm) = context.all_fsms.get(&sub_name) {
+        if let Some(sub_fsm) = context.hierarchy.unique.get(&sub_name) {
             let content = if nested {
                 generate_mermaid_hierarchical(
                     sub_fsm,
-                    context.all_fsms,
-                    context.struct_map,
+                    &context.hierarchy.unique,
                     context.include_guards,
-                    context.function_registry,
-                    context.resolve_type,
+                    context.workspace,
                 )?
             } else {
-                generate_mermaid_simple(sub_fsm, context.include_guards, context.function_registry)?
+                generate_mermaid_simple(sub_fsm, context.include_guards, context.workspace)?
             };
             output.write(
                 &target_dir.join(sub_name).with_extension(DIAGRAM_EXTENSION),
@@ -807,25 +577,4 @@ where
         }
     }
     Ok(())
-}
-
-fn collect_all_subfsms<F>(
-    fsm: &FsmDefinition,
-    all_fsms: &HashMap<String, &FsmDefinition>,
-    struct_map: &HashMap<String, HashMap<String, String>>,
-    discovered: &mut BTreeSet<String>,
-    resolve_type: F,
-) where
-    F: Fn(&str) -> String + Copy,
-{
-    let referenced = collect_referenced_fsms(fsm, struct_map, resolve_type);
-
-    for sub_name in referenced {
-        if all_fsms.contains_key(&sub_name) && !discovered.contains(&sub_name) {
-            discovered.insert(sub_name.clone());
-            if let Some(sub_fsm) = all_fsms.get(&sub_name) {
-                collect_all_subfsms(sub_fsm, all_fsms, struct_map, discovered, resolve_type);
-            }
-        }
-    }
 }
