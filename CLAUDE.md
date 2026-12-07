@@ -44,6 +44,8 @@ git commit --no-verify
 - ✓ MSRV compatibility (Rust 1.75.0)
 - ✓ Build with all features
 
+Clippy and tests run with `--workspace`, so they also cover the `fsm-gen` crates, which need Rust 1.89 or newer. The MSRV check (1.75) applies only to the `typed-fsm` library.
+
 **MSRV Setup (required for full validation):**
 ```bash
 # Install the MSRV toolchain for complete local validation
@@ -105,6 +107,13 @@ cargo clippy
 
 # Run clippy with all features
 cargo clippy --all-targets --all-features
+
+# Whole workspace (library + fsm-gen), as CI runs it; needs Rust 1.89+
+cargo test --workspace --all-features -- --test-threads=1
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# Generate Mermaid diagrams for the examples with fsm-gen
+cargo run -p fsm-gen -- examples/
 ```
 
 ## Project Structure
@@ -113,8 +122,12 @@ cargo clippy --all-targets --all-features
 typed-fsm/
 ├── src/
 │   ├── lib.rs              # Library entry point, public API
-│   └── fsm.rs              # Core macro implementation + unit tests + logging + concurrency
+│   ├── fsm.rs              # Core macro implementation + unit tests + logging + concurrency
+│   └── diagram-generation/ # fsm-gen: Mermaid diagram tool (separate workspace crates, Rust 1.89+)
+│       ├── core/           # typed-fsm-diagram-core: syn-based parser (grammar.rs) and diagram builder (lib.rs)
+│       └── cli/            # fsm-gen binary (main.rs) + CLI tests (tests/cli.rs)
 ├── examples/
+│   ├── diagram-generation/ # HOW_TO.md and .typed-fsm.toml.example for fsm-gen
 │   ├── motor.rs            # Motor control system (complex, event-driven)
 │   ├── traffic_light.rs    # Traffic light controller (simple, event-driven)
 │   ├── guards.rs           # Guards: ATM, door lock, order processing (v0.3.0)
@@ -168,6 +181,12 @@ Version: 0.4.0-dev
 **Transition Model**
 - `Transition::None`: Stay in current state
 - `Transition::To(S)`: Move to a new state (can carry payload data)
+
+**Diagram Generation (`fsm-gen`)**
+- A separate command-line tool in the Cargo workspace; the `typed-fsm` library does not depend on it and stays zero-dependency
+- Reads source code with `syn` without compiling it, so its grammar (`core/src/grammar.rs`) must stay in step with the `state_machine!` macro in `src/fsm.rs`
+- Not published to crates.io (workspace members are excluded from the `typed-fsm` package); users install it with `cargo install --git`
+- User documentation: `examples/diagram-generation/HOW_TO.md`
 
 **Zero-Cost Design Principles**
 - Uses static dispatch via enums (no `Box`, `dyn`, or heap allocations)
