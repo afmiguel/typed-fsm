@@ -5,14 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.9] - 2026-12-07
 
 ### Added
 - **Mermaid diagram generation (`fsm-gen`)**: a separate command-line tool that scans source files for `state_machine!` invocations and writes Mermaid state diagrams, including nested sub-FSMs and guard conditions. It reads the code without compiling it and warns about transitions it can't resolve. It isn't published on crates.io; install it with `cargo install --git https://github.com/afmiguel/typed-fsm fsm-gen`. See [examples/diagram-generation/HOW_TO.md](examples/diagram-generation/HOW_TO.md). Contributed by matt-blg ([#1](https://github.com/afmiguel/typed-fsm/pull/1), [#2](https://github.com/afmiguel/typed-fsm/pull/2)).
 
 ### Changed
 - **Cargo workspace**: the repository is now a workspace with the library plus `src/diagram-generation/core` (`typed-fsm-diagram-core`) and `src/diagram-generation/cli` (`fsm-gen`). The `typed-fsm` library is unchanged: still zero dependencies by default and Rust 1.75. Building or testing the whole workspace (`--workspace`) needs Rust 1.89 or newer.
-- **CI**: tests and clippy now run with `--workspace`, in GitHub Actions and in `ci-local.sh`.
+- **CI**: tests and clippy now run with `--workspace`, in GitHub Actions and in `ci-local.sh`. GitHub Actions now uses `actions/checkout@v5` (Node.js 20 is deprecated).
+- **Packaging**: `examples/diagram-generation/` is excluded from the published `typed-fsm` package.
 
 ## [0.4.8] - 2025-12-02
 
