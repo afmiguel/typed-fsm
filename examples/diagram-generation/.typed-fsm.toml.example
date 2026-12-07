@@ -1,0 +1,22 @@
+# typed-fsm Global Configuration
+
+# File or directory to scan for FSMs
+scan_path = "examples"
+
+# Directory for the generated diagrams
+output_dir = "target/docs/diagrams"
+
+[mermaid]
+
+# Rendering mode: "Hierarchical" (nested states) or "Simple"
+mode = "Hierarchical"
+
+# Which sub-FSM files to generate in addition to the main file:
+# "None"   - Only generate the main FSM file
+# "Flat"   - Generate a 'breakdown' folder with single-level sub-FSMs
+# "Nested" - Generate a 'breakdown' folder with hierarchical sub-FSMs
+# "Both"   - Generate both 'breakdown_flat' and 'breakdown_nested' folders
+breakdown = "Flat"
+
+# Whether to include transition guards in the diagram.
+include_guards = true
