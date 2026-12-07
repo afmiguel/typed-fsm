@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **typed-fsm** is a lightweight, zero-cost, **event-driven** Finite State Machine (FSM) microframework for Rust. It's designed for embedded systems (no-std compatible) and high-performance applications. The framework uses macros to generate type-safe, event-driven state machines with zero heap allocations.
 
-**Version:** 0.4.0-dev (on branch develop/v0.4.0)
+**Version:** 0.4.9 (published on crates.io; development happens on `main`)
 
 **New in v0.3.0:**
 - Guards (conditional transitions)
@@ -17,6 +17,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Concurrency support (ISR and multithreading safe dispatch)
 - Dropped events monitoring (`dropped_events_count()`, `reset_dropped_count()`)
 - Configurable queue capacity per FSM (`QueueCapacity` parameter)
+
+**Since v0.4.0:**
+- v0.4.5: `concurrent` uses `portable-atomic`, so it also works on AVR, Cortex-M and RISC-V
+- v0.4.9: `fsm-gen`, a separate Mermaid diagram tool in the Cargo workspace (see "Diagram Generation" below)
 
 ## CI Validation (Run Before Committing)
 
@@ -64,10 +68,16 @@ cargo build
 cargo build --release
 
 # Run examples
+cargo run --example blink          # Simplest FSM: LED on/off
 cargo run --example motor          # Motor control system
 cargo run --example traffic_light  # Traffic light controller
 cargo run --example guards         # Guards (conditional transitions)
 cargo run --example timeouts       # Timeouts (timer trait pattern)
+cargo run --example connection     # Network connection manager
+cargo run --example hierarchical   # Nested FSM inside another FSM's context
+cargo run --example traffic_intersection  # Concurrent FSMs in threads (Arc<Mutex>, channels)
+cargo run --example concurrent_isr --features concurrent
+cargo run --example concurrent_threads --features concurrent
 
 # Run logging example with feature flag
 RUST_LOG=info cargo run --example logging --features logging
@@ -75,7 +85,7 @@ RUST_LOG=info cargo run --example logging --features logging
 # Check for errors without building
 cargo check
 
-# Run all tests (100 tests with ~100% coverage)
+# Run all library tests (98 tests with ~100% coverage)
 cargo test --all-features -- --test-threads=1
 
 # Run tests with output
@@ -128,8 +138,12 @@ typed-fsm/
 │       └── cli/            # fsm-gen binary (main.rs) + CLI tests (tests/cli.rs)
 ├── examples/
 │   ├── diagram-generation/ # HOW_TO.md and .typed-fsm.toml.example for fsm-gen
+│   ├── blink.rs            # Simplest FSM: LED on/off
 │   ├── motor.rs            # Motor control system (complex, event-driven)
 │   ├── traffic_light.rs    # Traffic light controller (simple, event-driven)
+│   ├── connection.rs       # Network connection manager
+│   ├── hierarchical.rs     # Nested FSM inside another FSM's context
+│   ├── traffic_intersection.rs # Concurrent FSMs in threads (Arc<Mutex>, channels)
 │   ├── guards.rs           # Guards: ATM, door lock, order processing (v0.3.0)
 │   ├── logging.rs          # Logging: payment FSM with instrumentation (v0.3.0)
 │   ├── timeouts.rs         # Timeouts: WiFi, session, button debouncing (v0.3.0)
@@ -151,13 +165,14 @@ typed-fsm/
 ├── LICENSE-APACHE          # Apache 2.0 License
 └── CLAUDE.md               # This file
 
-Test Coverage: 100 tests covering ~100% of code paths
+Test Coverage (library): 98 tests covering ~100% of code paths
   - Core: 3 unit + 10 coverage + 8 edge cases + 13 integration = 34 tests
   - v0.3.0: 14 guards + 9 logging + 11 timeouts = 34 tests
   - v0.4.0: 21 concurrent tests = 21 tests
-  - Docs: 11 doc tests
+  - Docs: 9 doc tests
+fsm-gen (workspace): 55 core unit tests + 21 CLI tests = 76 tests
 Package Name: typed-fsm (crate name: typed_fsm)
-Version: 0.4.0-dev
+Version: 0.4.9
 ```
 
 ## Architecture
@@ -232,7 +247,11 @@ The project has near 100% code coverage with comprehensive test suites:
 - Resource management with exit actions
 - Events without state transitions
 - Multiple fields in states
-Total: 5 tests
+- `init()` running (or skipping) the initial entry action
+- Blink example behavior
+- Hierarchical (nested) FSM lifecycle and reinitialization
+- Concurrent FSM basics and synchronization
+Total: 13 tests
 
 ### Coverage Tests (`tests/coverage_tests.rs`)
 Comprehensive tests covering all macro-generated code paths:
@@ -261,7 +280,15 @@ Advanced scenarios and special patterns:
 Total: 8 tests
 
 ### Doc Tests
-- All code examples in documentation are tested (4 tests)
+- All code examples in documentation are tested (9 tests)
+
+### Guards, Logging, Timeouts and Concurrent Tests
+- `tests/guards_tests.rs` (14), `tests/logging_tests.rs` (9), `tests/timeouts_tests.rs` (11)
+- `tests/concurrent_tests.rs` (21): needs `--features concurrent` and `--test-threads=1` (shared static state)
+
+### fsm-gen Tests (workspace, Rust 1.89+)
+- `src/diagram-generation/core/src/lib.rs`: 55 unit tests (parsing, transition extraction, labels, hierarchy)
+- `src/diagram-generation/cli/tests/cli.rs`: 21 CLI tests (config, manifest, cleanup, warnings)
 
 **Test Strategy**: Tests validate not just correct behavior but also:
 - All branches of generated code
